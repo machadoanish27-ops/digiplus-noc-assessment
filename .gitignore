@@ -8,6 +8,7 @@ __pycache__/
 outputs/*.sqlite*
 outputs/workers/
 outputs/result.json
+outputs/receipt.json
 outputs/benchmark_*.json
 data/kpi_5min.csv
 data/kpi_late.csv

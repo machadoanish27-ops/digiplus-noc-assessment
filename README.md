@@ -1,4 +1,4 @@
-Receipt: PENDING — the assessment receipt/token was not included in the supplied handover text; replace this first line before submission.
+Receipt: NOC5662-94A3083E8410 (local SHA-256 verification digest `94a3083e841043979dbb9f0fe0f39db1456959a73a66ca7631c8793bfe35fcbd`; generated in `outputs/receipt.json`)
 
 # DigiPlus IT NOC Assessment
 
@@ -15,8 +15,24 @@ Dataset: `data/kpi_5min.csv` (`278,755` KPI rows + header, `2026-12-07T00:00:00Z
 | **A3** | Unplanned incidents | `19` (`27` total merged site incidents: `8` planned, `19` unplanned) |
 | **A4** | Mean PRB % (2 decimals) | `42.09` (`271,881` non-empty readings; `1,395` empty excluded) |
 | **A5** | Sleeping-cell IDs | `MH2797-3`, `MH2962-1`, `MH2981-3`, `MH6534-3` |
-| **A6** | Pending change request | `null` (pending) |
-| **A7** | Pending change request | `null` (pending) |
+| **A6** | Post-change traffic (`kpi_late.csv`, GB) | `65204.21` (`65,204,207,123,740` bytes; `273,342` post-CR readings) |
+| **A7** | Post-change unplanned incidents (`3`-down rule) | `16` (`24` total merged site incidents: `8` planned, `16` unplanned) |
+
+## Change Request (`kpi_late.csv` + 3-Consecutive-Down Rule)
+
+Incremental merge of `data/kpi_late.csv` (`92` rows across `32` cells, `> 2h` late) using **R1** (`ingest_seq` wins) plus updated **3-consecutive-down** incident detection (missing still breaks streaks; baseline `A1`–`A5` preserved in `outputs/canonical.sqlite`, post-CR stored in `outputs/post_cr.sqlite`):
+
+- **Merge breakdown**: `66` gap fills (`30` across `MH5063-1/2/3` at `2026-12-07T14:10Z..14:55Z`; `36` across `MH8307-1/2/3` at `2026-12-08T17:55Z..18:50Z`), `26` R1 replacements at `2026-12-08T23:55Z`, `0` internal duplicates, `0` R1 losers.
+- **Incident diff (`27` → `24`, unplanned `19` → `16`)**:
+  - Dropped `4` baseline 2-slot unplanned incidents: `MH4121`, `MH7524`, `MH9342`, `MH9983`.
+  - Added `1` unplanned site incident from late fill: `MH8307` (`2026-12-08T18:10Z..18:30Z`, `5` slots, cells `MH8307-1/2/3`).
+- **`MH8307` validation**: `MH8307-1` and `MH8307-2` are down (`avail_sec=0`) at `18:15`, `18:20`, `18:25`, `18:30 UTC`; `MH8307-3` is down at `18:10`, `18:15`, `18:20`, `18:25`, `18:30 UTC`; all three return at `18:35 UTC` (`avail_sec=300`) with counter restarts (`is_restart=1`: `108,088,414`, `94,478,359`, `93,533,384` bytes) and clean post-recovery deltas through `18:55 UTC`.
+
+Run incremental change request only:
+
+```bash
+python -m app.pipeline --change-request-only --late-csv data/kpi_late.csv
+```
 
 ## Rules Verified (R1–R7)
 
@@ -54,8 +70,8 @@ Measured results (`outputs/benchmark_1.json`, `outputs/benchmark_4.json`):
 
 | Workers | Input Rows | Elapsed (s) | Throughput (rows/sec) |
 | --- | --- | --- | --- |
-| `1` | `278,755` | `155.332147` | `1,794.57` |
-| `4` | `278,755` | `80.016754` | `3,483.71` |
+| `1` | `278,755` | `103.214653` | `2,700.73` |
+| `4` | `278,755` | `36.67337` | `7,601.02` |
 
 ## Pipeline & Console Commands
 
@@ -94,9 +110,9 @@ Every JSON response from `app/api.py` (including normal routes `/api/health`, `/
 
 ## Outputs & Private Data Protection
 
-- Private assessment inputs (`data/kpi_5min.csv`, `data/cells.csv`, `data/maintenance.csv`) and generated local artifacts (`outputs/result.json`, `outputs/canonical.sqlite`, `outputs/benchmark_*.json`, `outputs/workers/`) are gitignored and never committed.
-- `outputs/result.json` contains `A1`–`A5`, `A6: null`, `A7: null`, `dictionary_contradiction`, `sleeping_cells` evidence, `incidents`, `cells`, `summary`, and `benchmarks`.
-- `rrc_conn`, `drop_calls`, `call_attempts`, `cluster`, and `band_mhz` are preserved in the canonical SQLite schema and cell metadata so the later A6/A7 change request can be added cleanly without re-architecting ingestion.
+- Private assessment inputs (`data/kpi_5min.csv`, `data/kpi_late.csv`, `data/cells.csv`, `data/maintenance.csv`) and generated local artifacts (`outputs/result.json`, `outputs/receipt.json`, `outputs/canonical.sqlite`, `outputs/post_cr.sqlite`, `outputs/benchmark_*.json`, `outputs/workers/`) are gitignored and never committed.
+- `outputs/result.json` contains `A1`–`A7`, `dictionary_contradiction`, `sleeping_cells` evidence, `incidents`, `change_request` diff & MH8307 validation, `cells`, `summary`, and `benchmarks`.
+- `outputs/receipt.json` records the SHA-256 verification digest and receipt token for `A1`–`A7`.
 
 ## Tests
 

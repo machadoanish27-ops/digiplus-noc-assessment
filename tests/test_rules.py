@@ -413,3 +413,81 @@ def test_api_internal_error_handler_preserves_handover_ref(tmp_path: Path, monke
     assert r500.status_code == 500
     assert r500.json()["handover_ref"] == "NOC-5662"
 
+
+def test_change_request_late_merge_3down_and_receipt(tmp_path: Path, monkeypatch):
+    from app.pipeline import apply_change_request
+
+    t0 = datetime(2026, 12, 8, 17, 45, tzinfo=timezone.utc)
+    # Baseline:
+    # - C1-1: 2-slot unplanned incident at 17:45, 17:50 (dropped under 3-down rule!)
+    # - C2-1: 17:50 (dl=1000) then missing 17:55..18:35, then 18:40 (dl=200 -> restart in baseline)
+    # - C3-1: 17:45 (dl=500, seq=10) -> late file sends seq=5 (R1 loser!)
+    # - C4-1: 17:45 (dl=500, seq=10) -> late file sends dl=700, seq=20 (R1 replacement winner!)
+    base_rows = [
+        [t0.isoformat(), "C1-1", 0, 100, 10.0, 1],
+        [(t0 + timedelta(minutes=5)).isoformat(), "C1-1", 0, 100, 10.0, 2],
+        [(t0 + timedelta(minutes=10)).isoformat(), "C1-1", 300, 200, 10.0, 3],
+        [t0.isoformat(), "C2-1", 300, 1000, 10.0, 4],
+        [(t0 + timedelta(minutes=5)).isoformat(), "C2-1", 300, 1500, 10.0, 5],
+        [(t0 + timedelta(minutes=55)).isoformat(), "C2-1", 300, 500, 10.0, 6],  # 18:40
+        [t0.isoformat(), "C3-1", 300, 500, 10.0, 10],
+        [t0.isoformat(), "C4-1", 300, 500, 10.0, 10],
+    ]
+    _write_csv(tmp_path / "data" / "kpi_5min.csv", ["ts", "cell_id", "avail_sec", "dl_bytes_total", "prb_util", "ingest_seq"], base_rows)
+    _write_csv(
+        tmp_path / "data" / "cells.csv",
+        ["cell_id", "site_id", "vendor", "status"],
+        [[f"C{i}-1", f"C{i}", "ALPHA", "active"] for i in range(1, 5)],
+    )
+
+    base = run_pipeline(tmp_path / "data" / "kpi_5min.csv", tmp_path, workers=1, record_benchmark=False)
+    assert base["A1"] == 8
+    assert base["A3"] == 1  # C1-1 2-slot incident under 2-down rule
+
+    # Late file: fills C2-1 outage (18:15, 18:20, 18:25, 18:30 = 4 slots down) + return at 18:35 (dl=200, restart=1)
+    # plus C3-1 seq=5 (loses R1) and C4-1 seq=20 (wins R1)
+    late_rows = [
+        [(t0 + timedelta(minutes=30)).isoformat(), "C2-1", 0, 1500, 0.0, 50],  # 18:15
+        [(t0 + timedelta(minutes=35)).isoformat(), "C2-1", 0, 1500, 0.0, 51],  # 18:20
+        [(t0 + timedelta(minutes=40)).isoformat(), "C2-1", 0, 1500, 0.0, 52],  # 18:25
+        [(t0 + timedelta(minutes=45)).isoformat(), "C2-1", 0, 1500, 0.0, 53],  # 18:30
+        [(t0 + timedelta(minutes=50)).isoformat(), "C2-1", 300, 200, 12.0, 54], # 18:35 return restart=1
+        [t0.isoformat(), "C3-1", 300, 99999, 10.0, 5],   # loses to baseline seq=10
+        [t0.isoformat(), "C4-1", 300, 700, 10.0, 20],    # beats baseline seq=10
+    ]
+    late_path = tmp_path / "data" / "kpi_late.csv"
+    _write_csv(late_path, ["ts", "cell_id", "avail_sec", "dl_bytes_total", "prb_util", "ingest_seq"], late_rows)
+
+    post = apply_change_request(
+        output_db=tmp_path / "outputs" / "canonical.sqlite",
+        outputs=tmp_path / "outputs",
+        late_csv=late_path,
+        cells_path=tmp_path / "data" / "cells.csv",
+        windows_path=tmp_path / "data" / "maintenance.csv",
+        min_down_intervals=3,
+    )
+    # Baseline A1-A5 remain intact
+    assert post["A1"] == 8
+    assert post["A3"] == 1
+    cr = post["change_request"]
+    assert cr["status"] == "completed"
+    assert cr["gap_fills_count"] == 5
+    assert cr["replacements_count"] == 1
+    assert cr["r1_losers_count"] == 1
+    assert cr["post_cr_canonical_rows"] == 13
+    assert post["A7"] == 1  # C1-1 (2 slots) dropped, C2-1 (4 slots) added
+    assert cr["changed_incidents"]["dropped_count"] == 1
+    assert cr["changed_incidents"]["added_count"] == 1
+    assert (tmp_path / "outputs" / "receipt.json").exists()
+
+    # Check API endpoints with completed CR & receipt
+    monkeypatch.setattr(api, "OUTPUT", tmp_path / "outputs" / "result.json")
+    monkeypatch.setattr(api, "RECEIPT", tmp_path / "outputs" / "receipt.json")
+    monkeypatch.setattr(api, "CANONICAL_DB", tmp_path / "outputs" / "canonical.sqlite")
+    client = TestClient(api.app)
+    r_cr = client.get("/api/change-request")
+    assert r_cr.status_code == 200 and r_cr.json()["handover_ref"] == "NOC-5662" and r_cr.json()["status"] == "completed"
+    r_rc = client.get("/api/receipt")
+    assert r_rc.status_code == 200 and r_rc.json()["handover_ref"] == "NOC-5662"
+    assert r_rc.json()["receipt_token"].startswith("NOC5662-")
+

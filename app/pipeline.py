@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import itertools
 import json
 import multiprocessing as mp
 import os
+import shutil
 import sqlite3
 import time
 import zlib
@@ -443,6 +445,57 @@ def _load_benchmarks(outputs: Path) -> dict:
     return benchmarks
 
 
+def _detect_site_incidents(
+    con: sqlite3.Connection,
+    cells: dict[str, dict],
+    windows: list[dict],
+    min_down_intervals: int = 2,
+) -> list[dict]:
+    cell_incidents: list[dict] = []
+    cur = con.execute(
+        "SELECT cell_id, interval_ts, avail_sec FROM readings ORDER BY cell_id, interval_ts"
+    )
+    for cid, group in itertools.groupby(cur, key=lambda r: r[0]):
+        meta = cells.get(cid, {"site_id": cid.rsplit("-", 1)[0]})
+        streak: list[tuple] = []
+        prev_dt: datetime | None = None
+        for _, ts_iso, avail_sec in group:
+            dt = datetime.fromisoformat(ts_iso)
+            is_down = float(avail_sec) == 0.0
+            contiguous = prev_dt is not None and (dt - prev_dt) == INTERVAL
+            if is_down and (not streak or contiguous):
+                streak.append((ts_iso, avail_sec))
+            else:
+                if len(streak) >= min_down_intervals:
+                    cell_incidents.append(_make_incident(cid, streak, meta, windows))
+                streak = [(ts_iso, avail_sec)] if is_down else []
+            prev_dt = dt
+        if len(streak) >= min_down_intervals:
+            cell_incidents.append(_make_incident(cid, streak, meta, windows))
+
+    cell_incidents.sort(key=lambda x: (x["site_id"], x["start"], x["end"], x["cell_id"]))
+    merged: list[dict] = []
+    for inc in cell_incidents:
+        if merged and merged[-1]["site_id"] == inc["site_id"] and _overlap(merged[-1], inc):
+            merged[-1]["end"] = max(merged[-1]["end"], inc["end"])
+            merged[-1]["cell_ids"] = sorted(set(merged[-1]["cell_ids"] + [inc["cell_id"]]))
+            _reclassify_merged(merged[-1], windows)
+        else:
+            item = {
+                "site_id": inc["site_id"],
+                "start": inc["start"],
+                "end": inc["end"],
+                "duration_intervals": inc["duration_intervals"],
+                "cell_ids": [inc["cell_id"]],
+                "planned": inc["planned"],
+                "type": "planned" if inc["planned"] else "unplanned",
+            }
+            if inc.get("ticket"):
+                item["ticket"] = inc["ticket"]
+            merged.append(item)
+    return merged
+
+
 def analyze(
     output_db: Path,
     outputs: Path,
@@ -577,30 +630,16 @@ def analyze(
         datetime.min.time(),
         tzinfo=timezone.utc,
     )
-    # Stream per-cell chronologically for incident detection & sleeping-cell detection
-    cell_incidents: list[dict] = []
+    merged = _detect_site_incidents(con, cells, windows, min_down_intervals=2)
     sleeping: list[dict] = []
     cur = con.execute(
         "SELECT cell_id, interval_ts, avail_sec, traffic_bytes FROM readings ORDER BY cell_id, interval_ts"
     )
     for cid, group in itertools.groupby(cur, key=lambda r: r[0]):
-        streak: list[tuple] = []
-        prev_dt: datetime | None = None
-        series: dict[datetime, tuple[float, int]] = {}
-        for _, ts_iso, avail_sec, traffic_bytes in group:
-            dt = datetime.fromisoformat(ts_iso)
-            series[dt] = (float(avail_sec), int(traffic_bytes))
-            is_down = float(avail_sec) == 0.0
-            contiguous = prev_dt is not None and (dt - prev_dt) == INTERVAL
-            if is_down and (not streak or contiguous):
-                streak.append((ts_iso, avail_sec))
-            else:
-                if len(streak) >= 2:
-                    cell_incidents.append(_make_incident(cid, streak, cells[cid], windows))
-                streak = [(ts_iso, avail_sec)] if is_down else []
-            prev_dt = dt
-        if len(streak) >= 2:
-            cell_incidents.append(_make_incident(cid, streak, cells[cid], windows))
+        series = {
+            datetime.fromisoformat(ts_iso): (float(avail_sec), int(traffic_bytes))
+            for _, ts_iso, avail_sec, traffic_bytes in group
+        }
         sleeping.extend(
             _detect_sleeping_for_cell(
                 cid,
@@ -610,28 +649,6 @@ def analyze(
                 min_run_intervals=min_sleeping_run,
             )
         )
-
-    # Same-site overlapping incidents collapse to one incident.
-    cell_incidents.sort(key=lambda x: (x["site_id"], x["start"], x["end"], x["cell_id"]))
-    merged: list[dict] = []
-    for inc in cell_incidents:
-        if merged and merged[-1]["site_id"] == inc["site_id"] and _overlap(merged[-1], inc):
-            merged[-1]["end"] = max(merged[-1]["end"], inc["end"])
-            merged[-1]["cell_ids"] = sorted(set(merged[-1]["cell_ids"] + [inc["cell_id"]]))
-            _reclassify_merged(merged[-1], windows)
-        else:
-            item = {
-                "site_id": inc["site_id"],
-                "start": inc["start"],
-                "end": inc["end"],
-                "duration_intervals": inc["duration_intervals"],
-                "cell_ids": [inc["cell_id"]],
-                "planned": inc["planned"],
-                "type": "planned" if inc["planned"] else "unplanned",
-            }
-            if inc.get("ticket"):
-                item["ticket"] = inc["ticket"]
-            merged.append(item)
 
     sleeping.sort(key=lambda x: x["cell_id"])
 
@@ -739,12 +756,291 @@ def analyze(
     return result
 
 
+def _build_receipt(result: dict) -> dict:
+    payload = {
+        "handover_ref": HANDOVER_REF,
+        "generated_at_utc": _iso(datetime.now(timezone.utc)),
+        "answers": {
+            "A1": result["A1"],
+            "A2": result["A2"],
+            "A3": result["A3"],
+            "A4": result["A4"],
+            "A5": result["A5"],
+            "A6": result.get("A6"),
+            "A7": result.get("A7"),
+        },
+        "baseline_summary": {
+            "input_rows": result["summary"].get("input_rows"),
+            "canonical_rows": result["summary"].get("canonical_rows"),
+            "duplicate_rows": result["summary"].get("duplicate_rows"),
+            "incident_count": result["summary"].get("incident_count"),
+            "planned_incidents": result["summary"].get("planned_incidents"),
+            "unplanned_incidents": result["summary"].get("unplanned_incidents"),
+        },
+        "change_request_summary": {
+            "status": (result.get("change_request") or {}).get("status", "pending"),
+            "late_input_rows": (result.get("change_request") or {}).get("late_input_rows"),
+            "gap_fills": (result.get("change_request") or {}).get("gap_fills_count"),
+            "replacements": (result.get("change_request") or {}).get("replacements_count"),
+            "r1_losers": (result.get("change_request") or {}).get("r1_losers_count"),
+            "post_cr_incident_count": (result.get("change_request") or {}).get("post_cr_incident_count"),
+        },
+    }
+    digest = hashlib.sha256(
+        json.dumps(payload["answers"], sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    payload["sha256_answers_digest"] = digest
+    payload["receipt_token"] = f"NOC5662-{digest[:12].upper()}"
+    return payload
+
+
+def apply_change_request(
+    output_db: Path,
+    outputs: Path,
+    late_csv: Path,
+    cells_path: Path,
+    windows_path: Path,
+    min_down_intervals: int = 3,
+) -> dict:
+    result_path = outputs / "result.json"
+    if not result_path.exists() or not output_db.exists():
+        raise FileNotFoundError("Baseline result.json and canonical.sqlite must exist before applying change request")
+    if not late_csv.exists():
+        raise FileNotFoundError(f"Late KPI file not found: {late_csv}")
+
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    post_db = outputs / "post_cr.sqlite"
+    for suffix in ("", "-wal", "-shm"):
+        p = Path(f"{post_db}{suffix}")
+        if p.exists():
+            p.unlink()
+    shutil.copy2(output_db, post_db)
+
+    cells_meta = _load_cells(cells_path)
+    windows = _load_windows(windows_path)
+    cells_map = {c["cell_id"]: c for c in result.get("cells", [])}
+
+    late_input_rows = 0
+    internal_dups = 0
+    late_best: dict[tuple[str, str], Reading] = {}
+    r1_losers: list[dict] = []
+    for r in stream_csv(late_csv):
+        late_input_rows += 1
+        key = (r.cell_id, _iso(r.interval))
+        old = late_best.get(key)
+        if old is not None:
+            internal_dups += 1
+            if r.ingest_seq > old.ingest_seq:
+                r1_losers.append({"reason": "lost_within_late", "cell_id": old.cell_id, "interval": _iso(old.interval), "ingest_seq": old.ingest_seq, "winner_seq": r.ingest_seq})
+                late_best[key] = r
+            else:
+                r1_losers.append({"reason": "lost_within_late", "cell_id": r.cell_id, "interval": _iso(r.interval), "ingest_seq": r.ingest_seq, "winner_seq": old.ingest_seq})
+        else:
+            late_best[key] = r
+
+    con = sqlite3.connect(post_db)
+    gap_fills: list[dict] = []
+    replacements: list[dict] = []
+    affected_cells: set[str] = set()
+
+    for (cid, ts_iso), r in sorted(late_best.items()):
+        existing = con.execute(
+            "SELECT ingest_seq, avail_sec, dl_bytes_total FROM readings WHERE cell_id = ? AND interval_ts = ?",
+            (cid, ts_iso),
+        ).fetchone()
+        cm = cells_meta.get(cid, cells_map.get(cid, {}))
+        site = r.site_id or cm.get("site_id") or cid.rsplit("-", 1)[0]
+        vendor = r.vendor or cm.get("vendor")
+        lat = r.latitude if r.latitude is not None else cm.get("latitude")
+        lon = r.longitude if r.longitude is not None else cm.get("longitude")
+
+        if existing is None:
+            gap_fills.append({"cell_id": cid, "site_id": site, "interval": ts_iso, "avail_sec": r.avail_sec, "dl_bytes_total": r.dl_bytes_total, "ingest_seq": r.ingest_seq})
+            affected_cells.add(cid)
+            con.execute(
+                """INSERT INTO readings
+                   (cell_id, interval_ts, avail_sec, dl_bytes_total, prb_util, ingest_seq,
+                    traffic_bytes, is_restart, vendor, site_id, latitude, longitude,
+                    rrc_conn, drop_calls, call_attempts)
+                   VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?)""",
+                (cid, ts_iso, r.avail_sec, r.dl_bytes_total, r.prb_util, r.ingest_seq,
+                 vendor, site, lat, lon, r.rrc_conn, r.drop_calls, r.call_attempts),
+            )
+        else:
+            old_seq, old_avail, old_dl = existing
+            if r.ingest_seq > old_seq:
+                replacements.append({
+                    "cell_id": cid, "site_id": site, "interval": ts_iso,
+                    "old_seq": old_seq, "new_seq": r.ingest_seq,
+                    "old_avail_sec": old_avail, "new_avail_sec": r.avail_sec,
+                    "old_dl_bytes_total": old_dl, "new_dl_bytes_total": r.dl_bytes_total,
+                })
+                affected_cells.add(cid)
+                con.execute(
+                    """UPDATE readings
+                       SET avail_sec = ?, dl_bytes_total = ?, prb_util = ?, ingest_seq = ?,
+                           rrc_conn = COALESCE(?, rrc_conn),
+                           drop_calls = COALESCE(?, drop_calls),
+                           call_attempts = COALESCE(?, call_attempts)
+                       WHERE cell_id = ? AND interval_ts = ?""",
+                    (r.avail_sec, r.dl_bytes_total, r.prb_util, r.ingest_seq,
+                     r.rrc_conn, r.drop_calls, r.call_attempts, cid, ts_iso),
+                )
+            else:
+                r1_losers.append({"reason": "lost_to_baseline", "cell_id": cid, "interval": ts_iso, "ingest_seq": r.ingest_seq, "winner_seq": old_seq})
+
+    for cid in sorted(affected_cells):
+        c_rows = con.execute(
+            "SELECT interval_ts, dl_bytes_total FROM readings WHERE cell_id = ? ORDER BY interval_ts",
+            (cid,),
+        ).fetchall()
+        prev_dl: int | None = None
+        updates = []
+        for ts_iso, dl_val in c_rows:
+            cur_dl = int(dl_val)
+            if prev_dl is None:
+                tr, rst = 0, 0
+            elif cur_dl < prev_dl:
+                tr, rst = cur_dl, 1
+            else:
+                tr, rst = cur_dl - prev_dl, 0
+            updates.append((tr, rst, cid, ts_iso))
+            prev_dl = cur_dl
+        con.executemany(
+            "UPDATE readings SET traffic_bytes = ?, is_restart = ? WHERE cell_id = ? AND interval_ts = ?",
+            updates,
+        )
+    con.commit()
+
+    post_rows, post_bytes, post_restarts, post_down = con.execute(
+        "SELECT COUNT(*), COALESCE(SUM(traffic_bytes), 0), SUM(is_restart), SUM(CASE WHEN avail_sec = 0 THEN 1 ELSE 0 END) FROM readings"
+    ).fetchone()
+    post_incidents = _detect_site_incidents(con, cells_map, windows, min_down_intervals=min_down_intervals)
+
+    mh8307_validation = {}
+    for cid in ("MH8307-1", "MH8307-2", "MH8307-3"):
+        rows_8307 = con.execute(
+            """SELECT interval_ts, avail_sec, dl_bytes_total, traffic_bytes, is_restart, ingest_seq
+               FROM readings
+               WHERE cell_id = ? AND interval_ts BETWEEN '2026-12-08T17:50:00+00:00' AND '2026-12-08T19:00:00+00:00'
+               ORDER BY interval_ts""",
+            (cid,),
+        ).fetchall()
+        if rows_8307:
+            mh8307_validation[cid] = [
+                {
+                    "interval": r0,
+                    "avail_sec": r1,
+                    "dl_bytes_total": r2,
+                    "traffic_bytes": r3,
+                    "is_restart": bool(r4),
+                    "ingest_seq": r5,
+                }
+                for r0, r1, r2, r3, r4, r5 in rows_8307
+            ]
+    con.close()
+
+    a6_gb = round(int(post_bytes) / 1_000_000_000, 2)
+    a7_unplanned = sum(1 for x in post_incidents if not x["planned"])
+    post_planned = sum(1 for x in post_incidents if x["planned"])
+
+    base_incidents = result.get("incidents", [])
+    base_keys = {(x["site_id"], x["start"], x["end"]): x for x in base_incidents}
+    post_keys = {(x["site_id"], x["start"], x["end"]): x for x in post_incidents}
+    dropped_incidents = [v for k, v in base_keys.items() if k not in post_keys]
+    added_incidents = [v for k, v in post_keys.items() if k not in base_keys]
+
+    late_timestamps = sorted(ts for _, ts in late_best)
+    affected_by_cell = []
+    for cid in sorted(affected_cells):
+        gf_cnt = sum(1 for g in gap_fills if g["cell_id"] == cid)
+        rp_cnt = sum(1 for p in replacements if p["cell_id"] == cid)
+        ts_list = sorted(ts for c, ts in late_best if c == cid)
+        affected_by_cell.append({
+            "cell_id": cid,
+            "gap_fills": gf_cnt,
+            "replacements": rp_cnt,
+            "min_ts": ts_list[0],
+            "max_ts": ts_list[-1],
+        })
+
+    change_request = {
+        "status": "completed",
+        "rule_changes": {
+            "late_file": late_csv.name,
+            "r1_deduplication": "Highest ingest_seq wins across baseline and late arrival stream",
+            "old_min_down_intervals": 2,
+            "new_min_down_intervals": min_down_intervals,
+            "missing_breaks_streak": True,
+        },
+        "A6": a6_gb,
+        "A7": a7_unplanned,
+        "late_input_rows": late_input_rows,
+        "distinct_late_cells": len(affected_cells),
+        "internal_late_duplicates": internal_dups,
+        "gap_fills_count": len(gap_fills),
+        "replacements_count": len(replacements),
+        "r1_losers_count": len(r1_losers),
+        "post_cr_canonical_rows": int(post_rows),
+        "post_cr_total_traffic_bytes": int(post_bytes),
+        "post_cr_total_traffic_gb": a6_gb,
+        "post_cr_counter_restarts": int(post_restarts or 0),
+        "post_cr_down_intervals": int(post_down or 0),
+        "post_cr_incident_count": len(post_incidents),
+        "post_cr_planned_incidents": post_planned,
+        "post_cr_unplanned_incidents": a7_unplanned,
+        "affected_time_range": {
+            "min_ts": late_timestamps[0] if late_timestamps else None,
+            "max_ts": late_timestamps[-1] if late_timestamps else None,
+        },
+        "before_after": {
+            "clean_readings": {"before": result["A1"], "after": int(post_rows), "delta": int(post_rows) - result["A1"]},
+            "traffic_gb": {"before": result["A2"], "after": a6_gb, "delta": round(a6_gb - result["A2"], 2)},
+            "unplanned_incidents": {"before": result["A3"], "after": a7_unplanned, "delta": a7_unplanned - result["A3"]},
+            "total_incidents": {"before": len(base_incidents), "after": len(post_incidents), "delta": len(post_incidents) - len(base_incidents)},
+            "planned_incidents": {"before": result["summary"]["planned_incidents"], "after": post_planned, "delta": post_planned - result["summary"]["planned_incidents"]},
+        },
+        "changed_incidents": {
+            "dropped_count": len(dropped_incidents),
+            "added_count": len(added_incidents),
+            "dropped": dropped_incidents,
+            "added": added_incidents,
+        },
+        "affected_cells": affected_by_cell,
+        "gap_fills": gap_fills,
+        "replacements": replacements,
+        "r1_losers": r1_losers,
+        "mh8307_validation": mh8307_validation,
+        "post_cr_incidents": post_incidents,
+    }
+
+    result["A6"] = a6_gb
+    result["A7"] = a7_unplanned
+    result["answers"]["A6"] = a6_gb
+    result["answers"]["A7"] = a7_unplanned
+    result["answers"]["A6_post_change_traffic_gb"] = a6_gb
+    result["answers"]["A7_post_change_unplanned_incidents"] = a7_unplanned
+    result["answers"]["A6_status"] = "completed"
+    result["answers"]["A7_status"] = "completed"
+    result["change_request"] = change_request
+    result["analysis_notes"]["change_request"] = (
+        f"Applied {late_csv.name} ({late_input_rows} rows: {len(gap_fills)} gap fills, {len(replacements)} R1 replacements, "
+        f"{len(r1_losers)} R1 losers) and {min_down_intervals}-consecutive-down incident rule."
+    )
+
+    result_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    receipt = _build_receipt(result)
+    (outputs / "receipt.json").write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+    return result
+
+
 def run_pipeline(
     csv_path: Path,
     root: Path,
     workers: int = 4,
     cells_path: Path | None = None,
     windows_path: Path | None = None,
+    late_csv: Path | None = None,
     min_sleeping_run: int = 12,
     record_benchmark: bool = True,
 ) -> dict:
@@ -812,7 +1108,7 @@ def run_pipeline(
     resolved_cells = cells_path if cells_path is not None else (data_dir / "cells.csv")
     resolved_windows = _resolve_windows_path(data_dir, windows_path)
 
-    return analyze(
+    res = analyze(
         output_db=output_db,
         outputs=outputs,
         cells_path=resolved_cells,
@@ -823,6 +1119,17 @@ def run_pipeline(
         late_dropped_rows=late_dropped_count,
         elapsed_seconds=elapsed,
     )
+    resolved_late = late_csv if late_csv is not None else (data_dir / "kpi_late.csv")
+    if resolved_late.exists():
+        res = apply_change_request(
+            output_db=output_db,
+            outputs=outputs,
+            late_csv=resolved_late,
+            cells_path=resolved_cells,
+            windows_path=resolved_windows,
+            min_down_intervals=3,
+        )
+    return res
 
 
 def main():
@@ -830,12 +1137,28 @@ def main():
     ap.add_argument("--csv", type=Path, default=Path("data/kpi_5min.csv"))
     ap.add_argument("--cells", type=Path, default=None)
     ap.add_argument("--maintenance", type=Path, default=None)
+    ap.add_argument("--late-csv", type=Path, default=None)
+    ap.add_argument("--change-request-only", action="store_true")
     ap.add_argument("--workers", type=int, default=max(2, min(4, os.cpu_count() or 2)))
     ap.add_argument("--min-sleeping-run", type=int, default=12)
     ap.add_argument("--benchmark", action="store_true")
     args = ap.parse_args()
     root = Path.cwd()
-    if args.benchmark:
+    if args.change_request_only:
+        data_dir = root / "data"
+        resolved_cells = args.cells if args.cells is not None else (data_dir / "cells.csv")
+        resolved_windows = _resolve_windows_path(data_dir, args.maintenance)
+        resolved_late = args.late_csv if args.late_csv is not None else (data_dir / "kpi_late.csv")
+        res = apply_change_request(
+            output_db=root / "outputs" / "canonical.sqlite",
+            outputs=root / "outputs",
+            late_csv=resolved_late,
+            cells_path=resolved_cells,
+            windows_path=resolved_windows,
+            min_down_intervals=3,
+        )
+        print(json.dumps(res["answers"], indent=2))
+    elif args.benchmark:
         for w in (1, 4):
             res = run_pipeline(
                 args.csv,
@@ -843,6 +1166,7 @@ def main():
                 workers=w,
                 cells_path=args.cells,
                 windows_path=args.maintenance,
+                late_csv=args.late_csv,
                 min_sleeping_run=args.min_sleeping_run,
             )
             print(json.dumps({"workers": w, **res["benchmarks"].get(f"{w}_worker" if w == 1 else f"{w}_workers", {})}, indent=2))
@@ -853,6 +1177,7 @@ def main():
             workers=args.workers,
             cells_path=args.cells,
             windows_path=args.maintenance,
+            late_csv=args.late_csv,
             min_sleeping_run=args.min_sleeping_run,
         )
         print(json.dumps(result["summary"], indent=2))

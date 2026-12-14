@@ -437,7 +437,9 @@ async function renderOverview() {
           </div>
           <div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px">
             <span class="micro">A6 / A7 Post-Change</span>
-            <span class="badge slate">PENDING CHANGE REQUEST</span>
+            ${STATE.changeReq?.status === 'completed'
+              ? `<span class="badge mint mono" style="cursor:pointer" data-jump="change-request">A6 ${fmtNum(STATE.changeReq.A6, 2)} GB · A7 ${STATE.changeReq.A7}</span>`
+              : `<span class="badge slate">PENDING CHANGE REQUEST</span>`}
           </div>
         </div>
       </section>
@@ -1450,47 +1452,146 @@ function renderQuality() {
 /* ---------- View 8: Change Request ---------- */
 function renderChangeRequest() {
   const cr = STATE.changeReq || { status: 'pending', A6: null, A7: null, baseline: {} };
-  const b = cr.baseline || {};
+  if (cr.status !== 'completed') {
+    const b = cr.baseline || {};
+    $('stage').innerHTML = `
+      <div class="grid-12">
+        <div class="panel col-7">
+          <div class="panel-head">
+            <div>
+              <div class="micro">Change Request Interface</div>
+              <h2 class="panel-title">Post-Change Target Staging (A6 / A7)</h2>
+            </div>
+            <span class="badge slate">${esc((cr.status || 'pending').toUpperCase())}</span>
+          </div>
+          <p style="color:var(--text-muted);margin-top:0">${esc(cr.message || 'Awaiting change request specification.')}</p>
+          <div class="kpi-strip" style="grid-template-columns:1fr 1fr">
+            <div class="kpi-cell">
+              <div class="micro">A6 · Post-Change Traffic</div>
+              <div class="kpi-val" style="color:var(--text-dim)">${cr.A6 != null ? fmtNum(cr.A6, 2) + ' GB' : 'PENDING'}</div>
+              <div class="kpi-sub">Baseline A2: ${fmtNum(b.A2_total_traffic_gb, 2)} GB</div>
+            </div>
+            <div class="kpi-cell">
+              <div class="micro">A7 · Post-Change Unplanned</div>
+              <div class="kpi-val" style="color:var(--text-dim)">${cr.A7 != null ? fmtNum(cr.A7) : 'PENDING'}</div>
+              <div class="kpi-sub">Baseline A3: ${fmtNum(b.A3_unplanned_incidents)} incidents</div>
+            </div>
+          </div>
+        </div>
+        <div class="panel col-5">
+          <div class="panel-head"><div><div class="micro">Schema Readiness</div><h2 class="panel-title">Preserved Ingestion Fields</h2></div><span class="badge mint">READY</span></div>
+          <div style="color:var(--text-muted);font-size:12px">SQLite and REST API preserve <span class="mono">rrc_conn</span>, <span class="mono">drop_calls</span>, <span class="mono">call_attempts</span>, <span class="mono">cluster</span>, <span class="mono">band_mhz</span>.</div>
+        </div>
+      </div>`;
+    return;
+  }
+
+  const ba = cr.before_after || {};
+  const chg = cr.changed_incidents || { dropped: [], added: [] };
+  const mh = cr.mh8307_validation || {};
+
   $('stage').innerHTML = `
     <div class="grid-12">
-      <div class="panel col-7">
+      <div class="panel col-12">
         <div class="panel-head">
           <div>
-            <div class="micro">Change Request Interface</div>
-            <h2 class="panel-title">Post-Change Target Staging (A6 / A7)</h2>
+            <div class="micro">Change Request · ${esc(cr.rule_changes?.late_file || 'kpi_late.csv')} + ${cr.rule_changes?.new_min_down_intervals || 3}-Down Rule</div>
+            <h2 class="panel-title">Before vs After Assessment Impact (A6 &amp; A7)</h2>
           </div>
-          <span class="badge slate">${esc((cr.status || 'pending').toUpperCase())}</span>
+          <span class="badge mint">COMPLETED</span>
         </div>
-        <p style="color:var(--text-muted);margin-top:0">${esc(cr.message || 'Awaiting change request specification.')}</p>
-        <div class="kpi-strip" style="grid-template-columns:1fr 1fr">
+
+        <div class="kpi-strip" style="margin-top:0;grid-template-columns:repeat(4,minmax(0,1fr))">
           <div class="kpi-cell">
             <div class="micro">A6 · Post-Change Traffic</div>
-            <div class="kpi-val" style="color:var(--text-dim)">${cr.A6 != null ? fmtNum(cr.A6, 2) + ' GB' : 'PENDING'}</div>
-            <div class="kpi-sub">Baseline A2: ${fmtNum(b.A2_total_traffic_gb, 2)} GB</div>
+            <div class="kpi-val" style="color:var(--mint)">${fmtNum(cr.A6, 2)} GB</div>
+            <div class="kpi-sub">Before A2: ${fmtNum(ba.traffic_gb?.before, 2)} GB (${ba.traffic_gb?.delta >= 0 ? '+' : ''}${fmtNum(ba.traffic_gb?.delta, 2)} GB)</div>
           </div>
           <div class="kpi-cell">
             <div class="micro">A7 · Post-Change Unplanned</div>
-            <div class="kpi-val" style="color:var(--text-dim)">${cr.A7 != null ? fmtNum(cr.A7) : 'PENDING'}</div>
-            <div class="kpi-sub">Baseline A3: ${fmtNum(b.A3_unplanned_incidents)} incidents</div>
+            <div class="kpi-val" style="color:var(--coral)">${fmtNum(cr.A7)}</div>
+            <div class="kpi-sub">Before A3: ${fmtNum(ba.unplanned_incidents?.before)} (${ba.unplanned_incidents?.delta >= 0 ? '+' : ''}${ba.unplanned_incidents?.delta}) · ${cr.post_cr_planned_incidents} planned</div>
+          </div>
+          <div class="kpi-cell">
+            <div class="micro">Post-CR Clean Readings</div>
+            <div class="kpi-val">${fmtNum(cr.post_cr_canonical_rows)}</div>
+            <div class="kpi-sub">Baseline ${fmtNum(ba.clean_readings?.before)} + ${fmtNum(cr.gap_fills_count)} gap fills</div>
+          </div>
+          <div class="kpi-cell">
+            <div class="micro">Late Merge Audit (R1)</div>
+            <div class="kpi-val" style="color:var(--indigo-bright)">${fmtNum(cr.late_input_rows)} rows</div>
+            <div class="kpi-sub">${cr.distinct_late_cells} cells · ${cr.replacements_count} replacements · ${cr.r1_losers_count} R1 losers</div>
           </div>
         </div>
       </div>
 
-      <div class="panel col-5">
+      <div class="panel col-6">
         <div class="panel-head">
           <div>
-            <div class="micro">Schema Readiness</div>
-            <h2 class="panel-title">Preserved Ingestion Fields</h2>
+            <div class="micro">3-Consecutive-Down Rule + Late Merge</div>
+            <h2 class="panel-title">Changed Site Incidents (${chg.dropped_count} Dropped · ${chg.added_count} Added)</h2>
           </div>
-          <span class="badge mint">READY</span>
+          <span class="badge blue">${ba.total_incidents?.before} → ${ba.total_incidents?.after} total</span>
         </div>
-        <div style="color:var(--text-muted);font-size:12px">
-          The SQLite canonical store and REST API already retain:
-          <ul style="margin:10px 0 0;padding-left:18px;line-height:1.8">
-            <li><span class="mono">rrc_conn</span>, <span class="mono">drop_calls</span>, <span class="mono">call_attempts</span></li>
-            <li><span class="mono">cluster</span>, <span class="mono">band_mhz</span>, <span class="mono">vendor</span></li>
-            <li><span class="mono">is_restart</span> and 2h watermark lineage</li>
-          </ul>
+        <div class="micro" style="margin-bottom:6px;color:var(--amber)">Dropped 2-Slot Unplanned Incidents (${chg.dropped_count})</div>
+        <div class="table-wrap" style="margin-bottom:14px">
+          <table class="noc">
+            <thead><tr><th>Site</th><th>Cells</th><th>Window (UTC)</th><th>Reason</th></tr></thead>
+            <tbody>
+              ${(chg.dropped || []).map((inc) => `
+                <tr>
+                  <td class="mono" style="font-weight:600">${esc(inc.site_id)}</td>
+                  <td class="mono">${esc(inc.cell_ids.join(', '))}</td>
+                  <td class="mono">${fmtTs(inc.start)} → ${fmtShortTs(inc.end)}</td>
+                  <td><span class="badge amber">${inc.duration_intervals} slots &lt; 3</span></td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+        <div class="micro" style="margin-bottom:6px;color:var(--coral)">Added Site Incidents from Late Fill (${chg.added_count})</div>
+        <div class="table-wrap">
+          <table class="noc">
+            <thead><tr><th>Site</th><th>Cells</th><th>Window (UTC)</th><th>Duration</th></tr></thead>
+            <tbody>
+              ${(chg.added || []).map((inc) => `
+                <tr>
+                  <td class="mono" style="font-weight:600;color:var(--coral)">${esc(inc.site_id)}</td>
+                  <td class="mono">${esc(inc.cell_ids.join(', '))}</td>
+                  <td class="mono">${fmtTs(inc.start)} → ${fmtShortTs(inc.end)}</td>
+                  <td><span class="badge coral">${inc.duration_intervals} slots (${inc.duration_intervals * 5} min)</span></td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel col-6">
+        <div class="panel-head">
+          <div>
+            <div class="micro">Counter Restart &amp; Outage Recovery</div>
+            <h2 class="panel-title">MH8307 Explicit Validation (17:50–19:00 UTC)</h2>
+          </div>
+          <span class="badge coral">UNPLANNED</span>
+        </div>
+        <div class="table-wrap" style="max-height:360px">
+          <table class="noc">
+            <thead><tr><th>Cell</th><th>Interval (UTC)</th><th>Avail</th><th>Traffic</th><th>Restart</th></tr></thead>
+            <tbody>
+              ${Object.entries(mh).flatMap(([cid, rows]) =>
+                rows.filter((x) => x.interval >= '2026-12-08T18:05:00' && x.interval <= '2026-12-08T18:55:00').map((r) => `
+                  <tr>
+                    <td class="mono">${esc(cid)}</td>
+                    <td class="mono">${fmtShortTs(r.interval)}</td>
+                    <td class="mono" style="color:${r.avail_sec === 0 ? 'var(--coral)' : 'var(--mint)'}">${r.avail_sec}s</td>
+                    <td class="mono">${fmtBytes(r.traffic_bytes)}</td>
+                    <td>${r.is_restart ? `<span class="badge amber">RESTART</span>` : '—'}</td>
+                  </tr>
+                `)
+              ).join('')}
+            </tbody>
+          </table>
         </div>
       </div>
     </div>
@@ -1634,6 +1735,11 @@ async function boot() {
     $('navCellsBadge').textContent = result.summary?.cells ?? '—';
     $('navIncBadge').textContent = result.summary?.unplanned_incidents ?? '—';
     $('navSleepBadge').textContent = result.summary?.sleeping_cell_count ?? '—';
+    if ($('navCrBadge')) {
+      const done = changeReq?.status === 'completed';
+      $('navCrBadge').textContent = done ? 'A6/A7' : 'PENDING';
+      $('navCrBadge').className = `badge ${done ? 'mint' : 'slate'}`;
+    }
     $('windowTag').textContent = `${fmtShortTs(result.summary?.dataset_start)} → ${fmtShortTs(result.summary?.dataset_end)}`;
 
     await renderView();

@@ -16,6 +16,7 @@ from .config import HANDOVER_REF
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "outputs" / "result.json"
+RECEIPT = ROOT / "outputs" / "receipt.json"
 CANONICAL_DB = ROOT / "outputs" / "canonical.sqlite"
 FRONTEND = ROOT / "frontend"
 INTERVAL = timedelta(minutes=5)
@@ -502,6 +503,9 @@ def data_quality():
 @app.get("/api/change-request")
 def change_request():
     r = _result()
+    cr = r.get("change_request")
+    if cr and cr.get("status") == "completed":
+        return _json(cr)
     return _json(
         {
             "status": "pending",
@@ -521,6 +525,13 @@ def change_request():
             "message": "Awaiting official change request specification. No post-change metrics are fabricated.",
         }
     )
+
+
+@app.get("/api/receipt")
+def receipt():
+    if not RECEIPT.exists():
+        raise HTTPException(status_code=503, detail="Receipt not generated yet")
+    return _json(json.loads(RECEIPT.read_text(encoding="utf-8")))
 
 
 @app.get("/api/result")
