@@ -27,19 +27,20 @@ Dataset: `data/kpi_5min.csv` (`278,755` KPI rows + header, `2026-12-07T00:00:00Z
 - **R5 (Incidents & site merge)**: `2+` consecutive `avail_sec == 0` 5-minute intervals create a cell incident (`53` cell-level incidents); missing intervals break the streak. Overlapping incidents on the same site merge into one (`27` site-level incidents).
 - **R6 (Maintenance classification)**: `data/maintenance.csv` timestamps (`start_ist`, `end_ist`) are converted from IST (`UTC+05:30`) to UTC. An incident is `planned` only when the full merged incident `[start, end + 5m]` lies inside a maintenance window for that site (`8` planned, `19` unplanned).
 - **R7 (PRB vendor contradiction — Data Wins)**:
-  - **Wrong dictionary statement**: The data dictionary assumes `prb_util` is reported on a uniform `0–100` percentage scale across all vendors.
-  - **What the data proves**: Joining `kpi_5min.csv` with `cells.csv` vendor mappings proves **ALPHA** (`120,250` non-empty readings, `min=0.0`, `max=98.67`, `mean=42.08%`) and **BRAVO** (`112,341` non-empty readings, `min=0.0`, `max=99.50`, `mean=42.07%`) report `0–100` percentage units, whereas **CHARLIE** (`39,290` non-empty readings, `min=0.0`, `max=0.995`, `mean=0.421746`) reports a `0–1` fraction/ratio (`100%` of values `<= 1.0`). Normalizing CHARLIE by `× 100` aligns it to `42.17%` and yields the true network mean of **`42.09%`** (excluding `1,395` empty readings).
+  - **Wrong dictionary statement**: `"ALPHA and CHARLIE send a percentage. BRAVO sends a ratio from 0 to 1."`
+  - **Observed correct interpretation**: `"ALPHA and BRAVO send percentages on a 0–100 scale. CHARLIE sends a 0–1 ratio and must be multiplied by 100."`
+  - **What the data proves**: Joining `kpi_5min.csv` with `cells.csv` vendor mappings shows **ALPHA** (`120,250` non-empty rows, `min=0.0`, `max=98.67`, `mean=42.08%`) and **BRAVO** (`112,341` non-empty rows, `min=0.0`, `max=99.50`, `mean=42.07%`) both report `0–100` percentages, whereas **CHARLIE** (`39,290` non-empty rows, `min=0.0`, `max=0.995`, `mean=0.421746`) reports values predominantly `< 1.0` (`100%` in `[0.0, 0.995]`). Multiplying CHARLIE by `100` produces percentage values (`42.17%` vendor mean) and yields the final normalized network mean of **`42.09%`** (excluding `1,395` empty readings).
 
 ## Sleeping-Cell Evidence
 
-Conservative Day-1 vs Day-2 same-time comparison excluding the `4` decommissioned cells (`MH1053-3`, `MH2209-1`, `MH5294-1`, `MH6856-3`) and short night-time idle noise (`<= 10` slots): requires `>= 12` consecutive available intervals (`avail_sec > 0`) with `0` traffic on Day 2 where at least half of same-time Day-1 intervals are present and `100%` of present Day-1 intervals were available with positive traffic:
+Conservative Day-1 vs Day-2 same-time comparison excluding the `4` decommissioned cells (`MH1053-3`, `MH2209-1`, `MH5294-1`, `MH6856-3`) and short night-time idle noise (`<= 10` slots): requires `>= 12` consecutive available intervals (`avail_sec > 0`) with `0` traffic on Day 2, with at least half of the same-time Day-1 intervals present and all present Day-1 comparison intervals available and carrying positive traffic:
 
 | Cell ID | Site | Vendor | Silent Window (UTC) | Consecutive Slots | Day-1 Same-Time Baseline |
 | --- | --- | --- | --- | --- | --- |
-| `MH2797-3` | `MH2797` | `ALPHA` | `2026-12-08T05:40Z` → `10:25Z` | `58` (`290 min`) | `58/58` slots active, `10.08 GB` (`173.81 MB/slot` avg) |
-| `MH2962-1` | `MH2962` | `ALPHA` | `2026-12-08T06:15Z` → `10:35Z` | `53` (`265 min`) | `50/53` slots active, `13.62 GB` (`272.44 MB/slot` avg) |
-| `MH2981-3` | `MH2981` | `BRAVO` | `2026-12-08T10:50Z` → `15:25Z` | `56` (`280 min`) | `56/56` slots active, `19.15 GB` (`341.99 MB/slot` avg) |
-| `MH6534-3` | `MH6534` | `BRAVO` | `2026-12-08T10:45Z` → `13:20Z` | `32` (`160 min`) | `32/32` slots active, `18.64 GB` (`582.61 MB/slot` avg) |
+| `MH2797-3` | `MH2797` | `ALPHA` | `2026-12-08T05:40Z` → `10:25Z` | `58` (`290 min`) | `58 of 58` same-time Day-1 intervals active & available, `10.08 GB` (`173.81 MB/slot` avg) |
+| `MH2962-1` | `MH2962` | `ALPHA` | `2026-12-08T06:15Z` → `10:35Z` | `53` (`265 min`) | `50 of 53` same-time Day-1 intervals active & available (3 missing), `13.62 GB` (`272.44 MB/slot` avg) |
+| `MH2981-3` | `MH2981` | `BRAVO` | `2026-12-08T10:50Z` → `15:25Z` | `56` (`280 min`) | `56 of 56` same-time Day-1 intervals active & available, `19.15 GB` (`341.99 MB/slot` avg) |
+| `MH6534-3` | `MH6534` | `BRAVO` | `2026-12-08T10:45Z` → `13:20Z` | `32` (`160 min`) | `32 of 32` same-time Day-1 intervals active & available, `18.64 GB` (`582.61 MB/slot` avg) |
 
 ## Benchmark: 1 vs 4 Workers (Real 278,755-Row Dataset)
 
