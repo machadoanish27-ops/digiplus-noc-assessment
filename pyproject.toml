@@ -1,0 +1,12 @@
+[project]
+name = "digiplus-noc"
+version = "0.1.0"
+description = "Streaming NOC pipeline and console for the DigiPlus IT campus assessment"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi==0.116.1",
+  "uvicorn[standard]==0.35.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

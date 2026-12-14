@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DigiPlus NOC Console</title>
+  <style>
+    :root{font-family:Inter,system-ui,-apple-system,Segoe UI,sans-serif;background:#0b1020;color:#e8edf7}
+    *{box-sizing:border-box}body{margin:0;background:linear-gradient(180deg,#0b1020,#101827);min-height:100vh}
+    header{padding:22px 28px;border-bottom:1px solid #26314a;position:sticky;top:0;background:#0b1020ee;backdrop-filter:blur(8px);z-index:3}
+    h1{font-size:22px;margin:0}.muted{color:#95a1b9;font-size:13px}.wrap{max-width:1400px;margin:0 auto;padding:24px}
+    .cards{display:grid;grid-template-columns:repeat(6,minmax(130px,1fr));gap:12px}.card,.panel{background:#121a2c;border:1px solid #26314a;border-radius:14px;box-shadow:0 8px 24px #0004}
+    .card{padding:16px}.label{font-size:12px;color:#95a1b9}.value{font-size:25px;font-weight:700;margin-top:5px}
+    .grid{display:grid;grid-template-columns:1.1fr .9fr;gap:16px;margin-top:16px}.panel{padding:16px}.panel h2{font-size:15px;margin:0 0 12px}.toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:10px}
+    select,input,button{background:#0c1323;border:1px solid #2b3956;color:#e8edf7;border-radius:9px;padding:9px 10px}button{cursor:pointer}
+    .table-wrap{overflow:auto;max-height:420px}.table{width:100%;border-collapse:collapse;font-size:12px}.table th,.table td{padding:8px;border-bottom:1px solid #26314a;text-align:left;white-space:nowrap}.table th{color:#95a1b9}
+    .table td.wrap-cell{white-space:normal;min-width:260px}
+    canvas{width:100%;height:500px;background:#0c1323;border-radius:10px;border:1px solid #26314a}.legend{display:flex;gap:14px;flex-wrap:wrap;font-size:11px;color:#95a1b9;margin-top:8px}
+    .dot{width:9px;height:9px;border-radius:50%;display:inline-block;margin-right:4px}.green{background:#4ade80}.red{background:#fb7185}.amber{background:#fbbf24}.gray{background:#64748b}.purple{background:#c084fc}
+    .status{margin-left:auto;font-size:12px}.incident-unplanned{color:#fb7185;font-weight:600}.incident-planned{color:#fbbf24;font-weight:600}
+    @media(max-width:1000px){.cards{grid-template-columns:repeat(3,1fr)}.grid{grid-template-columns:1fr}}@media(max-width:650px){.cards{grid-template-columns:repeat(2,1fr)}}
+  </style>
+</head>
+<body>
+<header><div class="wrap" style="padding:0"><div style="display:flex;align-items:center;gap:12px"><div><h1>DigiPlus NOC Console</h1><div class="muted">Streaming KPI handover · <span id="ref">NOC-5662</span></div></div><div id="status" class="status">loading…</div></div></div></header>
+<main class="wrap">
+  <section class="cards" id="cards"></section>
+  <section class="grid">
+    <div class="panel"><h2>All-cell timeline / map (480 cells)</h2>
+      <div class="toolbar"><label class="muted">Interval <input id="time" type="range" min="0" max="0" value="0" /></label><span id="timeLabel" class="muted"></span><span id="slotStats" class="muted" style="margin-left:auto"></span></div>
+      <canvas id="map" width="900" height="500"></canvas>
+      <div class="legend"><span><i class="dot green"></i>traffic / healthy</span><span><i class="dot red"></i>down (avail=0)</span><span><i class="dot amber"></i>available + no traffic</span><span><i class="dot gray"></i>missing</span><span><i class="dot purple"></i>decommissioned</span></div>
+    </div>
+    <div class="panel"><h2>Incidents (<span id="incCount">0</span>)</h2><div class="table-wrap"><table class="table"><thead><tr><th>Site</th><th>Start (UTC)</th><th>End (UTC)</th><th>Cells</th><th>Type</th></tr></thead><tbody id="incidents"></tbody></table></div></div>
+  </section>
+  <section class="panel" style="margin-top:16px"><h2>Sleeping-cell suspects (<span id="sleepCount">0</span>)</h2><div class="table-wrap"><table class="table"><thead><tr><th>Cell</th><th>Site</th><th>Vendor</th><th>Silent Window (UTC)</th><th>Duration</th><th>Day-1 Baseline</th><th>Evidence</th></tr></thead><tbody id="sleeping"></tbody></table></div></section>
+</main>
+<script>
+let DATA={cells:[],byInterval:new Map()}, intervals=[];
+const $=id=>document.getElementById(id);
+function fmt(n){return n==null?'—':new Intl.NumberFormat('en-IN',{maximumFractionDigits:2}).format(n)}
+function fmtTs(s){return new Date(s).toISOString().replace('T',' ').slice(0,16)+'Z'}
+function card(label,value){return `<div class="card"><div class="label">${label}</div><div class="value">${value}</div></div>`}
+async function get(p){const r=await fetch(p); const j=await r.json(); if(!r.ok) throw new Error(j.error||j.detail||'request failed'); return j}
+function renderCards(s){
+  $('cards').innerHTML=[
+    card('Clean readings (A1)',fmt(s.canonical_rows)),
+    card('Traffic GB (A2)',fmt(s.total_traffic_gb)),
+    card('Unplanned incidents (A3)',fmt(s.unplanned_incidents)),
+    card('Planned incidents',fmt(s.planned_incidents)),
+    card('Mean PRB % (A4)',fmt(s.avg_prb_util_percent)),
+    card('Sleeping suspects (A5)',fmt(s.sleeping_cell_count))
+  ].join('');
+}
+function coords(cell,i){
+  if(cell.latitude!=null && cell.longitude!=null){return {x:(cell.longitude+180)/360*900,y:(90-cell.latitude)/180*500}}
+  const cols=Math.ceil(Math.sqrt(DATA.cells.length)); const rows=Math.ceil(DATA.cells.length/cols); return {x:25+(i%cols)*(850/Math.max(1,cols-1)), y:25+Math.floor(i/cols)*(450/Math.max(1,rows-1))};
+}
+function draw(){
+ const c=$('map'),ctx=c.getContext('2d');ctx.clearRect(0,0,c.width,c.height); if(!intervals.length)return;
+ const idx=Number($('time').value), ts=intervals[idx]; $('timeLabel').textContent=fmtTs(ts);
+ const by=DATA.byInterval.get(ts)||new Map();
+ let up=0,down=0,zero=0,miss=0;
+ DATA.cells.forEach((cell,i)=>{
+   const p=coords(cell,i);const r=by.get(cell.cell_id);let fill='#64748b';
+   if(r){
+     if(Number(r.avail_sec)===0){fill='#fb7185';down++}
+     else if(Number(r.traffic_bytes)===0){fill='#fbbf24';zero++}
+     else{fill='#4ade80';up++}
+   }else{
+     if(cell.decommissioned){fill='#c084fc'}
+     miss++
+   }
+   ctx.fillStyle=fill;ctx.beginPath();ctx.arc(p.x,p.y,4.5,0,Math.PI*2);ctx.fill();
+ });
+ $('slotStats').textContent=`active:${up} down:${down} idle:${zero} missing:${miss}`;
+}
+async function boot(){
+ try{
+  const [summary,inc,sleep,cells,timeline]=await Promise.all([get('/api/summary'),get('/api/incidents'),get('/api/sleeping-cells'),get('/api/cells'),get('/api/timeline')]);
+  renderCards(summary);
+  DATA.cells=cells.cells;
+  const byInt=new Map();
+  for(const row of timeline.timeline){
+    let m=byInt.get(row.interval);
+    if(!m){m=new Map();byInt.set(row.interval,m)}
+    m.set(row.cell_id,row);
+  }
+  DATA.byInterval=byInt;
+  intervals=[...byInt.keys()].sort();
+  $('time').max=Math.max(0,intervals.length-1); $('time').value=intervals.length-1; $('time').addEventListener('input',draw); draw();
+  $('incCount').textContent=inc.incidents.length;
+  $('incidents').innerHTML=inc.incidents.map(x=>`<tr><td>${x.site_id}</td><td>${fmtTs(x.start)}</td><td>${fmtTs(x.end)}</td><td>${x.cell_ids.join(', ')}</td><td class="incident-${x.type}">${x.type}${x.ticket?' ('+x.ticket+')':''}</td></tr>`).join('')||'<tr><td colspan="5">No incidents</td></tr>';
+  $('sleepCount').textContent=sleep.sleeping_cells.length;
+  $('sleeping').innerHTML=sleep.sleeping_cells.map(x=>`<tr><td>${x.cell_id}</td><td>${x.site_id}</td><td>${x.vendor||'—'}</td><td>${fmtTs(x.interval)} → ${fmtTs(x.end_interval||x.interval)}</td><td>${x.duration_minutes?x.duration_minutes+' min':'—'} (${x.zero_run_intervals} slots)</td><td>${fmt(x.baseline_traffic_bytes)} bytes</td><td class="wrap-cell">${x.evidence}</td></tr>`).join('')||'<tr><td colspan="7">No suspects</td></tr>';
+  $('status').textContent=`Dataset: ${fmtTs(summary.dataset_start)} → ${fmtTs(summary.dataset_end)} · ${fmt(summary.canonical_rows)} rows`;
+ }catch(e){$('status').textContent=e.message}
+}
+boot();
+</script>
+</body>
+</html>

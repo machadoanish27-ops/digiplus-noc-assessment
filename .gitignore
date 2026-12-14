@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.env
+.env.*
+!.env.example
+outputs/*.sqlite*
+outputs/workers/
+outputs/result.json
+outputs/benchmark_*.json
+data/kpi_5min.csv
+data/cells.csv
+data/maintenance.csv
+data/maintenance_windows.csv
