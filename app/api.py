@@ -54,21 +54,21 @@ def _open_db() -> sqlite3.Connection | None:
 
 
 def _grid_intervals(r: dict, con: sqlite3.Connection | None) -> list[str]:
+    start_s = r.get("summary", {}).get("dataset_start")
+    end_s = r.get("summary", {}).get("dataset_end")
+    if start_s and end_s:
+        cur = datetime.fromisoformat(start_s)
+        end = datetime.fromisoformat(end_s)
+        out = []
+        while cur <= end:
+            out.append(cur.astimezone(timezone.utc).isoformat())
+            cur += INTERVAL
+        return out
     if con is not None:
         rows = con.execute("SELECT DISTINCT interval_ts FROM readings ORDER BY interval_ts").fetchall()
         if rows:
             return [row[0] for row in rows]
-    start_s = r.get("summary", {}).get("dataset_start")
-    end_s = r.get("summary", {}).get("dataset_end")
-    if not start_s or not end_s:
-        return []
-    cur = datetime.fromisoformat(start_s)
-    end = datetime.fromisoformat(end_s)
-    out = []
-    while cur <= end:
-        out.append(cur.astimezone(timezone.utc).isoformat())
-        cur += INTERVAL
-    return out
+    return []
 
 
 @app.exception_handler(StarletteHTTPException)
@@ -136,15 +136,15 @@ def sleeping_cells():
                 cid = sc["cell_id"]
                 scale = scales.get(sc.get("vendor") or "", 100.0 if sc.get("vendor") == "CHARLIE" else 1.0)
                 d2 = con.execute(
-                    """SELECT COUNT(*), COALESCE(SUM(rrc_conn), 0), COALESCE(SUM(call_attempts), 0),
-                              AVG(prb_util)
+                    """SELECT COUNT(*), COUNT(rrc_conn), SUM(rrc_conn),
+                              COUNT(call_attempts), SUM(call_attempts), AVG(prb_util)
                        FROM readings
                        WHERE cell_id = ? AND interval_ts >= ? AND interval_ts <= ?""",
                     (cid, sc["interval"], sc.get("end_interval", sc["interval"])),
                 ).fetchone()
                 d1 = con.execute(
-                    """SELECT COUNT(*), COALESCE(SUM(rrc_conn), 0), COALESCE(SUM(call_attempts), 0),
-                              AVG(prb_util)
+                    """SELECT COUNT(*), COUNT(rrc_conn), SUM(rrc_conn),
+                              COUNT(call_attempts), SUM(call_attempts), AVG(prb_util)
                        FROM readings
                        WHERE cell_id = ? AND interval_ts >= ? AND interval_ts <= ?""",
                     (
@@ -153,12 +153,12 @@ def sleeping_cells():
                         sc.get("baseline_end_interval", sc["baseline_interval"]),
                     ),
                 ).fetchone()
-                item["silent_rrc_conn"] = int(d2[1]) if d2 and d2[0] else None
-                item["silent_call_attempts"] = int(d2[2]) if d2 and d2[0] else None
-                item["silent_avg_prb_pct"] = round(d2[3] * scale, 2) if d2 and d2[3] is not None else None
-                item["baseline_rrc_conn"] = int(d1[1]) if d1 and d1[0] else None
-                item["baseline_call_attempts"] = int(d1[2]) if d1 and d1[0] else None
-                item["baseline_avg_prb_pct"] = round(d1[3] * scale, 2) if d1 and d1[3] is not None else None
+                item["silent_rrc_conn"] = int(d2[2]) if d2 and d2[1] else None
+                item["silent_call_attempts"] = int(d2[4]) if d2 and d2[3] else None
+                item["silent_avg_prb_pct"] = round(d2[5] * scale, 2) if d2 and d2[5] is not None else None
+                item["baseline_rrc_conn"] = int(d1[2]) if d1 and d1[1] else None
+                item["baseline_call_attempts"] = int(d1[4]) if d1 and d1[3] else None
+                item["baseline_avg_prb_pct"] = round(d1[5] * scale, 2) if d1 and d1[5] is not None else None
             enriched.append(item)
     finally:
         if con is not None:

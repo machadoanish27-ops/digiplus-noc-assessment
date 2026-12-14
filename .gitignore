@@ -10,6 +10,8 @@ outputs/workers/
 outputs/result.json
 outputs/benchmark_*.json
 data/kpi_5min.csv
+data/kpi_late.csv
 data/cells.csv
 data/maintenance.csv
 data/maintenance_windows.csv
+qa/recordings/

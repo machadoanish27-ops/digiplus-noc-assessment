@@ -184,7 +184,8 @@ def worker_main(worker_id: int, workers: int, queue: mp.Queue, tmp_dir: str) -> 
             ingest_seq = item[5]
 
             fin_ts = finalized_up_to.get(cell_id)
-            if fin_ts is not None and ts <= fin_ts:
+            prev_max = max_seen.get(cell_id)
+            if (fin_ts is not None and ts <= fin_ts) or (prev_max is not None and ts < prev_max - LATENESS):
                 late_dropped_count += 1
                 continue
 
@@ -358,20 +359,24 @@ def _detect_sleeping_for_cell(
     cid: str,
     meta: dict,
     series: dict[datetime, tuple[float, int]],
+    day2_start: datetime | None = None,
     min_run_intervals: int = 12,
 ) -> list[dict]:
     if meta.get("decommissioned") or meta.get("status") == "decommissioned":
         return []
     candidates = sorted(series)
+    if not candidates:
+        return []
+    if day2_start is None:
+        d0 = candidates[0].astimezone(timezone.utc).date()
+        day2_start = datetime.combine(d0 + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc)
     runs: list[list[datetime]] = []
     cur: list[datetime] = []
     for dt in candidates:
         avail, traffic = series[dt]
-        has_prev_day = (dt - timedelta(days=1)) in series or any(
-            (d < dt and (dt - d).days >= 1) for d in candidates[:1]
-        )
-        # Only evaluate intervals on Day 2+ where Day 1 exists in the cell's dataset
-        qualifies = has_prev_day and avail > 0 and traffic == 0
+        is_day2 = dt >= day2_start
+        # Only evaluate intervals on Day 2+ (starting at interval 288)
+        qualifies = is_day2 and avail > 0 and traffic == 0
         contiguous = bool(cur and dt - cur[-1] == INTERVAL)
         if qualifies and (not cur or contiguous):
             cur.append(dt)
@@ -382,11 +387,16 @@ def _detect_sleeping_for_cell(
     if len(cur) >= min_run_intervals:
         runs.append(cur)
 
+    first_ts = candidates[0]
     findings = []
     for run in runs:
         d1_present = []
         for dt in run:
-            prev = series.get(dt - timedelta(days=1))
+            prev_dt = dt - timedelta(days=1)
+            if prev_dt == first_ts:
+                # Skip the cell's very first reading (traffic=0 by R3, not idle)
+                continue
+            prev = series.get(prev_dt)
             if prev is not None:
                 d1_present.append(prev)
         if len(d1_present) < max(1, len(run) // 2):
@@ -562,6 +572,11 @@ def analyze(
 
     mean_prb_pct = (prb_norm_sum / prb_non_empty_total) if prb_non_empty_total else None
 
+    day2_start = datetime.combine(
+        start_ts.astimezone(timezone.utc).date() + timedelta(days=1),
+        datetime.min.time(),
+        tzinfo=timezone.utc,
+    )
     # Stream per-cell chronologically for incident detection & sleeping-cell detection
     cell_incidents: list[dict] = []
     sleeping: list[dict] = []
@@ -586,7 +601,15 @@ def analyze(
             prev_dt = dt
         if len(streak) >= 2:
             cell_incidents.append(_make_incident(cid, streak, cells[cid], windows))
-        sleeping.extend(_detect_sleeping_for_cell(cid, cells[cid], series, min_run_intervals=min_sleeping_run))
+        sleeping.extend(
+            _detect_sleeping_for_cell(
+                cid,
+                cells[cid],
+                series,
+                day2_start=day2_start,
+                min_run_intervals=min_sleeping_run,
+            )
+        )
 
     # Same-site overlapping incidents collapse to one incident.
     cell_incidents.sort(key=lambda x: (x["site_id"], x["start"], x["end"], x["cell_id"]))
@@ -632,11 +655,12 @@ def analyze(
 
     dictionary_contradiction = {
         "rule": "R7",
-        "wrong_dictionary_statement": "prb_util is reported on a uniform 0-100 percentage scale across all vendors/cells.",
+        "wrong_dictionary_statement": "ALPHA and CHARLIE send a percentage. BRAVO sends a ratio from 0 to 1.",
+        "observed_correct_interpretation": "ALPHA and BRAVO send percentages on a 0-100 scale. CHARLIE sends a 0-1 ratio and must be multiplied by 100.",
         "what_data_proves": (
-            "Joining kpi_5min.csv with cells.csv vendor mapping proves ALPHA (max=98.67, mean=42.08) and "
-            "BRAVO (max=99.50, mean=42.07) report prb_util in 0-100 percentage units, whereas CHARLIE "
-            "(all 39,290 non-empty readings in [0.0, 0.995], mean=0.421746) reports prb_util as a 0-1 fraction/ratio. "
+            "Joining kpi_5min.csv with cells.csv vendor mapping proves ALPHA (120,250 non-empty rows, max=98.67, mean=42.08) and "
+            "BRAVO (112,341 non-empty rows, max=99.50, mean=42.07) report prb_util in 0-100 percentage units, whereas CHARLIE "
+            "(39,290 non-empty rows, all in [0.0, 0.995], mean=0.421746) reports prb_util as a 0-1 fraction/ratio. "
             "Multiplying CHARLIE by 100 normalizes CHARLIE to 42.17% and yields an overall mean PRB of 42.09% "
             "(excluding 1,395 empty prb_util readings)."
         ),

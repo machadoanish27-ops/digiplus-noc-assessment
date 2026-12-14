@@ -264,3 +264,152 @@ def test_api_handover_ref_normal_and_error_responses(tmp_path: Path, monkeypatch
     r503 = client.get("/api/summary")
     assert r503.status_code == 503
     assert r503.json()["handover_ref"] == "NOC-5662"
+
+
+def test_exact_2h_boundary_and_just_beyond_2h_lateness(tmp_path: Path):
+    # Max lateness = 2h: row at max_seen - 2h is accepted; row at max_seen - 2h05m is dropped even on first late arrival
+    t0 = datetime(2026, 12, 7, 0, 0, tzinfo=timezone.utc)
+    kpi_rows = [
+        [(t0 + timedelta(hours=4)).isoformat(), "C1-1", 300, 5000, 10.0, 1],
+        # Exactly 2h behind max_seen (02:00) -> ACCEPTED
+        [(t0 + timedelta(hours=2)).isoformat(), "C1-1", 300, 2000, 10.0, 2],
+        # Just beyond 2h (01:55 = 2h05m behind 04:00) -> DROPPED even though no prior row <= 02:00 was finalized yet
+        [(t0 + timedelta(hours=1, minutes=55)).isoformat(), "C1-1", 300, 1000, 10.0, 3],
+    ]
+    _write_csv(tmp_path / "data" / "kpi_5min.csv", ["ts", "cell_id", "avail_sec", "dl_bytes_total", "prb_util", "ingest_seq"], kpi_rows)
+    _write_csv(tmp_path / "data" / "cells.csv", ["cell_id", "site_id", "vendor", "status"], [["C1-1", "C1", "ALPHA", "active"]])
+
+    res = run_pipeline(tmp_path / "data" / "kpi_5min.csv", tmp_path, workers=1, record_benchmark=False)
+    assert res["A1"] == 2
+    assert res["summary"]["late_dropped_rows"] == 1
+    con = sqlite3.connect(tmp_path / "outputs" / "canonical.sqlite")
+    rows = con.execute("SELECT interval_ts, traffic_bytes FROM readings ORDER BY interval_ts").fetchall()
+    con.close()
+    assert rows[0][1] == 0
+    assert rows[1][1] == 3000  # 5000 - 2000
+
+
+def test_multiple_restarts_and_missing_between_readings(tmp_path: Path):
+    t0 = datetime(2026, 12, 7, 0, 0, tzinfo=timezone.utc)
+    kpi_rows = [
+        [t0.isoformat(), "C1-1", 300, 1000, 10.0, 1],  # first -> 0
+        # Missing t0+5m
+        [(t0 + timedelta(minutes=10)).isoformat(), "C1-1", 300, 3500, 10.0, 2],  # normal delta -> 2500
+        [(t0 + timedelta(minutes=15)).isoformat(), "C1-1", 300, 900, 10.0, 3],   # restart #1 -> 900
+        [(t0 + timedelta(minutes=20)).isoformat(), "C1-1", 300, 400, 10.0, 4],   # restart #2 -> 400
+        [(t0 + timedelta(minutes=25)).isoformat(), "C1-1", 300, 400, 10.0, 5],   # flat -> 0
+    ]
+    _write_csv(tmp_path / "data" / "kpi_5min.csv", ["ts", "cell_id", "avail_sec", "dl_bytes_total", "prb_util", "ingest_seq"], kpi_rows)
+    _write_csv(tmp_path / "data" / "cells.csv", ["cell_id", "site_id", "vendor", "status"], [["C1-1", "C1", "ALPHA", "active"]])
+
+    res = run_pipeline(tmp_path / "data" / "kpi_5min.csv", tmp_path, workers=1, record_benchmark=False)
+    assert res["summary"]["counter_restarts"] == 2
+    assert res["summary"]["total_traffic_bytes"] == 3800
+
+
+def test_maintenance_boundaries_and_separate_same_site_incidents(tmp_path: Path):
+    # Maintenance in UTC via IST: 2026-12-08 06:30..07:00 IST == 2026-12-08 01:00..01:30 UTC
+    base = datetime(2026, 12, 8, 1, 0, tzinfo=timezone.utc)
+    rows = []
+    seq = 0
+    def add_streak(cid, start_min, count):
+        nonlocal seq
+        for k in range(count):
+            seq += 1
+            rows.append([(base + timedelta(minutes=start_min + 5 * k)).isoformat(), cid, 0, 100, 0.0, seq])
+
+    # S1-1: 01:00..01:25 (ends 01:30) -> fully inside [01:00, 01:30] -> PLANNED
+    add_streak("S1-1", 0, 6)
+    # S2-1: 00:55..01:10 -> starts BEFORE maintenance -> UNPLANNED
+    add_streak("S2-1", -5, 4)
+    # S3-1: 01:20..01:30 (ends 01:35) -> ends AFTER maintenance -> UNPLANNED
+    add_streak("S3-1", 20, 3)
+    # S4-1: 00:55..01:30 (ends 01:35) -> spans maintenance on both ends -> UNPLANNED
+    add_streak("S4-1", -5, 8)
+    # S5-1: two separate non-overlapping incidents at S5 (01:00..01:05 and 01:20..01:25) -> stay 2 separate planned incidents
+    add_streak("S5-1", 0, 2)
+    add_streak("S5-1", 20, 2)
+
+    _write_csv(tmp_path / "data" / "kpi_5min.csv", ["ts", "cell_id", "avail_sec", "dl_bytes_total", "prb_util", "ingest_seq"], rows)
+    _write_csv(
+        tmp_path / "data" / "cells.csv",
+        ["cell_id", "site_id", "vendor", "status"],
+        [[f"S{i}-1", f"S{i}", "ALPHA", "active"] for i in range(1, 6)],
+    )
+    _write_csv(
+        tmp_path / "data" / "maintenance.csv",
+        ["ticket", "site_id", "activity", "start_ist", "end_ist"],
+        [[f"CHG-{i}", f"S{i}", "Upgrade", "2026-12-08 06:30", "2026-12-08 07:00"] for i in range(1, 6)],
+    )
+
+    res = run_pipeline(tmp_path / "data" / "kpi_5min.csv", tmp_path, workers=2, record_benchmark=False)
+    assert res["summary"]["incident_count"] == 6
+    assert res["summary"]["planned_incidents"] == 3  # S1 + two separate incidents at S5
+    assert res["A3"] == 3  # S2, S3, S4
+    by_site = {}
+    for inc in res["incidents"]:
+        by_site.setdefault(inc["site_id"], []).append(inc)
+    assert by_site["S1"][0]["type"] == "planned"
+    assert by_site["S2"][0]["type"] == "unplanned"
+    assert by_site["S3"][0]["type"] == "unplanned"
+    assert by_site["S4"][0]["type"] == "unplanned"
+    assert len(by_site["S5"]) == 2 and all(x["type"] == "planned" for x in by_site["S5"])
+
+
+def test_sleeping_cell_with_missing_day1_midnight_and_legitimate_low_traffic(tmp_path: Path):
+    t0 = datetime(2026, 12, 7, 0, 0, tzinfo=timezone.utc)
+    rows = []
+    seq = 0
+    counters = {"C-SLEEP-M": 1000, "C-LOW": 1000, "C-ACTIVE": 1000}
+    for d in range(2):
+        for i in range(36):
+            ts = t0 + timedelta(days=d, minutes=5 * i)
+            for cid in counters:
+                # C-SLEEP-M misses Day-1 00:00 and 00:05, then sleeps right at Day-2 00:00..00:55 (12 slots)
+                if d == 0 and cid == "C-SLEEP-M" and i in (0, 1):
+                    continue
+                delta = 5000
+                if d == 1 and cid == "C-SLEEP-M" and 0 <= i < 12:
+                    delta = 0
+                # C-LOW has 0 traffic at 00:00..00:55 on BOTH Day 1 and Day 2 (legitimate quiet night)
+                if cid == "C-LOW" and 0 <= i < 12:
+                    delta = 0
+                counters[cid] += delta
+                seq += 1
+                rows.append([ts.isoformat(), cid, 300, counters[cid], 20.0, seq])
+
+    _write_csv(tmp_path / "data" / "kpi_5min.csv", ["ts", "cell_id", "avail_sec", "dl_bytes_total", "prb_util", "ingest_seq"], rows)
+    _write_csv(
+        tmp_path / "data" / "cells.csv",
+        ["cell_id", "site_id", "vendor", "status"],
+        [["C-SLEEP-M", "S1", "ALPHA", "active"], ["C-LOW", "S2", "BRAVO", "active"], ["C-ACTIVE", "S3", "CHARLIE", "active"]],
+    )
+
+    res = run_pipeline(tmp_path / "data" / "kpi_5min.csv", tmp_path, workers=2, record_benchmark=False)
+    assert res["A5"] == ["C-SLEEP-M"]
+    assert res["sleeping_cells"][0]["baseline_present_intervals"] == 9
+    assert res["sleeping_cells"][0]["zero_run_intervals"] == 12
+
+
+def test_invalid_prb_raises_parse_error(tmp_path: Path):
+    import pytest
+    t0 = datetime(2026, 12, 7, 0, 0, tzinfo=timezone.utc)
+    _write_csv(
+        tmp_path / "data" / "kpi_5min.csv",
+        ["ts", "cell_id", "avail_sec", "dl_bytes_total", "prb_util", "ingest_seq"],
+        [[t0.isoformat(), "A-1", 300, 100, "not-a-number", 1]],
+    )
+    from app.parse import stream_csv
+    with pytest.raises(ValueError, match="Invalid row 2"):
+        list(stream_csv(tmp_path / "data" / "kpi_5min.csv"))
+
+
+def test_api_internal_error_handler_preserves_handover_ref(tmp_path: Path, monkeypatch):
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{not valid json", encoding="utf-8")
+    monkeypatch.setattr(api, "OUTPUT", bad_json)
+    client = TestClient(api.app, raise_server_exceptions=False)
+    r500 = client.get("/api/summary")
+    assert r500.status_code == 500
+    assert r500.json()["handover_ref"] == "NOC-5662"
+

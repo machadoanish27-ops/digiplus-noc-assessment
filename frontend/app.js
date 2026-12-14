@@ -24,6 +24,7 @@ const STATE = {
   timelineCellId: null,
   cellTimelines: new Map(),
   topoNodes: [],
+  countUpDone: false,
 };
 
 const VIEW_TITLES = {
@@ -107,16 +108,23 @@ function showLoading() {
 
 function animateCountUp(el, target, decimals = 0, suffix = '') {
   if (!el || target == null) return;
+  const finalStr = fmtNum(decimals === 0 ? Math.round(target) : Number(Number(target).toFixed(decimals)), decimals) + suffix;
+  if (STATE.countUpDone || document.hidden) {
+    el.textContent = finalStr;
+    return;
+  }
   const start = performance.now();
-  const dur = 480;
-  function tick(now) {
-    const t = Math.min(1, (now - start) / dur);
-    const eased = 1 - Math.pow(1 - t, 3);
+  const dur = 200;
+  const timer = setInterval(() => {
+    const t = Math.min(1, (performance.now() - start) / dur);
+    const eased = 0.72 + 0.28 * (1 - Math.pow(1 - t, 3));
     const val = target * eased;
     el.textContent = fmtNum(decimals === 0 ? Math.round(val) : Number(val.toFixed(decimals)), decimals) + suffix;
-    if (t < 1) requestAnimationFrame(tick);
-  }
-  requestAnimationFrame(tick);
+    if (t >= 1) {
+      clearInterval(timer);
+      el.textContent = finalStr;
+    }
+  }, 16);
 }
 
 /* ---------- Drawer ---------- */
@@ -144,10 +152,10 @@ function buildTopologyLayout(cells) {
   });
 
   const clKeys = [...clusters.keys()].sort();
-  const cols = Math.max(1, Math.ceil(Math.sqrt(clKeys.length)));
+  const cols = clKeys.length === 8 ? 4 : Math.max(1, Math.ceil(Math.sqrt(clKeys.length)));
   const rows = Math.max(1, Math.ceil(clKeys.length / cols));
   const W = 1000, H = 540;
-  const padX = 110, padY = 85;
+  const padX = 125, padY = 135;
   const cellW = (W - padX * 2) / Math.max(1, cols - 1);
   const cellH = (H - padY * 2) / Math.max(1, rows - 1);
 
@@ -161,7 +169,7 @@ function buildTopologyLayout(cells) {
     const cy = rows === 1 ? H / 2 : padY + gy * cellH;
     const siteMap = clusters.get(cl);
     const sites = [...siteMap.keys()].sort();
-    const ringR = Math.min(68, Math.max(36, 26 + sites.length * 1.9));
+    const ringR = Math.min(72, Math.max(38, 28 + sites.length * 2.0));
 
     sites.forEach((sid, si) => {
       const ang = (si / Math.max(1, sites.length)) * Math.PI * 2 - Math.PI / 2;
@@ -171,8 +179,8 @@ function buildTopologyLayout(cells) {
       siteAnchors.push({ cluster: cl, site_id: sid, x: sx, y: sy, cx, cy, cells: sectorCells.map((x) => x.cell_id) });
 
       sectorCells.forEach((cell, ki) => {
-        const sAng = ang + ((ki - (sectorCells.length - 1) / 2) * 0.42);
-        const sR = 11;
+        const sAng = ang + ((ki - (sectorCells.length - 1) / 2) * 0.44);
+        const sR = 13;
         nodes.push({
           ...cell,
           sx,
@@ -283,13 +291,13 @@ function drawTopology(canvas, snapMap, opts = {}) {
     const x = node.x * sx;
     const y = node.y * sy;
     const isSelected = opts.selectedCell === node.cell_id || opts.selectedSite === node.site_id;
-    const r = (opts.mini ? 2.8 : 4.1) + (isSelected ? 2.2 : 0);
+    const r = (opts.mini ? 2.6 : 3.4) + (isSelected ? 2.0 : 0);
 
     ctx.save();
     ctx.globalAlpha = active ? 1 : 0.12;
 
     if (st === 'missing') {
-      // Visually distinct hollow slate ring + cross
+      // Visually distinct hollow slate ring
       ctx.strokeStyle = COLORS.slate;
       ctx.lineWidth = 1.4;
       ctx.beginPath();
@@ -317,6 +325,10 @@ function drawTopology(canvas, snapMap, opts = {}) {
       ctx.beginPath();
       ctx.arc(x, y, r, 0, Math.PI * 2);
       ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.strokeStyle = COLORS.bg;
+      ctx.lineWidth = 0.8;
+      ctx.stroke();
     }
 
     if (isSelected) {
@@ -481,6 +493,7 @@ async function renderOverview() {
   animateCountUp($('kpiA3'), r.A3, 0);
   animateCountUp($('kpiA4'), r.A4, 2, '%');
   animateCountUp($('kpiA5'), (r.A5 || []).length, 0);
+  STATE.countUpDone = true;
 
   drawTopology($('miniTopo'), latestSnap, { mini: true });
   drawTrafficChart($('ovChart'), $('ovTooltip'), tr?.series_5min || [], { height: 210, compact: true });
@@ -759,13 +772,6 @@ async function renderPulse() {
 /* ---------- View 3: Incidents ---------- */
 function renderIncidents() {
   const all = STATE.result?.incidents || [];
-  const q = STATE.incSearch.trim().toLowerCase();
-  const filtered = all.filter((inc) => {
-    const typeOk = STATE.incFilter === 'all' || inc.type === STATE.incFilter;
-    const qOk = !q || inc.site_id.toLowerCase().includes(q) || inc.cell_ids.some((c) => c.toLowerCase().includes(q)) || (inc.ticket || '').toLowerCase().includes(q);
-    return typeOk && qOk;
-  });
-
   const plannedCount = all.filter((x) => x.planned).length;
   const unplannedCount = all.filter((x) => !x.planned).length;
 
@@ -789,88 +795,101 @@ function renderIncidents() {
           </div>
           <input id="incSearchInput" class="input" type="search" placeholder="Search site, cell, or ticket…" value="${esc(STATE.incSearch)}" style="margin-left:auto;width:240px" />
         </div>
-
-        ${filtered.length ? `
-          <div class="table-wrap">
-            <table class="noc">
-              <thead>
-                <tr><th>Site</th><th>Classification</th><th>Ticket</th><th>Affected Cells</th><th>Start (UTC)</th><th>End (UTC)</th><th>Duration</th></tr>
-              </thead>
-              <tbody>
-                ${filtered.map((inc, i) => `
-                  <tr class="clickable" data-inc-idx="${i}">
-                    <td class="mono" style="font-weight:600">${esc(inc.site_id)}</td>
-                    <td><span class="badge ${inc.planned ? 'blue' : 'coral'}">${esc(inc.type.toUpperCase())}</span></td>
-                    <td class="mono" style="color:var(--text-muted)">${esc(inc.ticket || '—')}</td>
-                    <td class="mono">${esc(inc.cell_ids.join(', '))}</td>
-                    <td class="mono">${fmtTs(inc.start)}</td>
-                    <td class="mono">${fmtTs(inc.end)}</td>
-                    <td class="mono">${inc.duration_intervals} slots (${inc.duration_intervals * 5} min)</td>
-                  </tr>
-                `).join('')}
-              </tbody>
-            </table>
-          </div>
-        ` : `<div class="empty-state">No incidents match the active filter.</div>`}
+        <div id="incTableContainer"></div>
       </div>
     </div>
   `;
 
+  function updateIncTable() {
+    const q = STATE.incSearch.trim().toLowerCase();
+    const filtered = all.filter((inc) => {
+      const typeOk = STATE.incFilter === 'all' || inc.type === STATE.incFilter;
+      const qOk = !q || inc.site_id.toLowerCase().includes(q) || inc.cell_ids.some((c) => c.toLowerCase().includes(q)) || (inc.ticket || '').toLowerCase().includes(q);
+      return typeOk && qOk;
+    });
+    const container = $('incTableContainer');
+    container.innerHTML = filtered.length ? `
+      <div class="table-wrap">
+        <table class="noc">
+          <thead>
+            <tr><th>Site</th><th>Classification</th><th>Ticket</th><th>Affected Cells</th><th>Start (UTC)</th><th>End (UTC)</th><th>Duration</th></tr>
+          </thead>
+          <tbody>
+            ${filtered.map((inc, i) => `
+              <tr class="clickable" data-inc-idx="${i}">
+                <td class="mono" style="font-weight:600">${esc(inc.site_id)}</td>
+                <td><span class="badge ${inc.planned ? 'blue' : 'coral'}">${esc(inc.type.toUpperCase())}</span></td>
+                <td class="mono" style="color:var(--text-muted)">${esc(inc.ticket || '—')}</td>
+                <td class="mono">${esc(inc.cell_ids.join(', '))}</td>
+                <td class="mono">${fmtTs(inc.start)}</td>
+                <td class="mono">${fmtTs(inc.end)}</td>
+                <td class="mono">${inc.duration_intervals} slots (${inc.duration_intervals * 5} min)</td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      </div>
+    ` : `<div class="empty-state">No incidents match the active filter.</div>`;
+
+    container.querySelectorAll('[data-inc-idx]').forEach((row) =>
+      row.addEventListener('click', () => {
+        const inc = filtered[Number(row.dataset.incIdx)];
+        openDrawer(
+          'Incident Investigation',
+          `${inc.site_id} · ${inc.type.toUpperCase()}`,
+          `
+            <div style="display:flex;gap:8px;margin-bottom:14px">
+              <span class="badge ${inc.planned ? 'blue' : 'coral'}">${inc.type.toUpperCase()}</span>
+              ${inc.ticket ? `<span class="badge blue">${esc(inc.ticket)}</span>` : `<span class="badge coral">NO COVERING WINDOW</span>`}
+            </div>
+            <div class="panel" style="padding:14px;margin-bottom:14px">
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+                <div><div class="micro">Start (UTC)</div><div class="mono">${fmtTs(inc.start)}</div></div>
+                <div><div class="micro">End Slot (UTC)</div><div class="mono">${fmtTs(inc.end)}</div></div>
+                <div><div class="micro">Duration</div><div class="mono">${inc.duration_intervals} intervals (${inc.duration_intervals * 5} min)</div></div>
+                <div><div class="micro">Affected Cells</div><div class="mono">${inc.cell_ids.length}</div></div>
+              </div>
+            </div>
+            <div class="micro" style="margin-bottom:8px">Evidence & Rule R5/R6 Check</div>
+            <p style="color:var(--text-muted);font-size:12px;margin:0 0 14px">
+              ${inc.planned
+                ? `All down intervals across ${esc(inc.cell_ids.join(', '))} fall completely inside maintenance ticket ${esc(inc.ticket)} (IST window converted to UTC).`
+                : `2+ consecutive avail_sec == 0 slots detected across ${esc(inc.cell_ids.join(', '))} with no fully enclosing site maintenance window.`}
+            </p>
+            <div style="display:flex;flex-direction:column;gap:8px">
+              <button class="btn" id="incJumpPulse">Inspect Interval in Network Pulse →</button>
+              ${inc.cell_ids.map((cid) => `<button class="btn sm" data-inc-tl="${esc(cid)}">Open ${esc(cid)} 576-Slot Timeline</button>`).join('')}
+            </div>
+          `
+        );
+        $('incJumpPulse').addEventListener('click', () => {
+          closeDrawer();
+          jumpToPulse(inc.start, inc.site_id, inc.cell_ids[0]);
+        });
+        $('drawerBody').querySelectorAll('[data-inc-tl]').forEach((b) =>
+          b.addEventListener('click', () => {
+            STATE.timelineCellId = b.dataset.incTl;
+            closeDrawer();
+            navigate('timeline');
+          })
+        );
+      })
+    );
+  }
+
+  updateIncTable();
+
   $('incFilterPills').querySelectorAll('[data-if]').forEach((b) =>
     b.addEventListener('click', () => {
       STATE.incFilter = b.dataset.if;
-      renderIncidents();
+      $('incFilterPills').querySelectorAll('[data-if]').forEach((x) => x.classList.toggle('active', x === b));
+      updateIncTable();
     })
   );
   $('incSearchInput').addEventListener('input', (e) => {
     STATE.incSearch = e.target.value;
-    renderIncidents();
+    updateIncTable();
   });
-
-  $('stage').querySelectorAll('[data-inc-idx]').forEach((row) =>
-    row.addEventListener('click', () => {
-      const inc = filtered[Number(row.dataset.incIdx)];
-      openDrawer(
-        'Incident Investigation',
-        `${inc.site_id} · ${inc.type.toUpperCase()}`,
-        `
-          <div style="display:flex;gap:8px;margin-bottom:14px">
-            <span class="badge ${inc.planned ? 'blue' : 'coral'}">${inc.type.toUpperCase()}</span>
-            ${inc.ticket ? `<span class="badge blue">${esc(inc.ticket)}</span>` : `<span class="badge coral">NO COVERING WINDOW</span>`}
-          </div>
-          <div class="panel" style="padding:14px;margin-bottom:14px">
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
-              <div><div class="micro">Start (UTC)</div><div class="mono">${fmtTs(inc.start)}</div></div>
-              <div><div class="micro">End Slot (UTC)</div><div class="mono">${fmtTs(inc.end)}</div></div>
-              <div><div class="micro">Duration</div><div class="mono">${inc.duration_intervals} intervals (${inc.duration_intervals * 5} min)</div></div>
-              <div><div class="micro">Affected Cells</div><div class="mono">${inc.cell_ids.length}</div></div>
-            </div>
-          </div>
-          <div class="micro" style="margin-bottom:8px">Evidence & Rule R5/R6 Check</div>
-          <p style="color:var(--text-muted);font-size:12px;margin:0 0 14px">
-            ${inc.planned
-              ? `All down intervals across ${esc(inc.cell_ids.join(', '))} fall completely inside maintenance ticket ${esc(inc.ticket)} (IST window converted to UTC).`
-              : `2+ consecutive avail_sec == 0 slots detected across ${esc(inc.cell_ids.join(', '))} with no fully enclosing site maintenance window.`}
-          </p>
-          <div style="display:flex;flex-direction:column;gap:8px">
-            <button class="btn" id="incJumpPulse">Inspect Interval in Network Pulse →</button>
-            ${inc.cell_ids.map((cid) => `<button class="btn sm" data-inc-tl="${esc(cid)}">Open ${esc(cid)} 576-Slot Timeline</button>`).join('')}
-          </div>
-        `
-      );
-      $('incJumpPulse').addEventListener('click', () => {
-        closeDrawer();
-        jumpToPulse(inc.start, inc.site_id, inc.cell_ids[0]);
-      });
-      $('drawerBody').querySelectorAll('[data-inc-tl]').forEach((b) =>
-        b.addEventListener('click', () => {
-          STATE.timelineCellId = b.dataset.incTl;
-          closeDrawer();
-          navigate('timeline');
-        })
-      );
-    })
-  );
 }
 
 /* ---------- View 4: Sleeping Cells ---------- */
@@ -1071,13 +1090,17 @@ function drawTrafficChart(canvas, tipEl, points, opts = {}) {
       ctx.stroke();
     }
 
-    // X labels
-    ctx.fillStyle = 'rgba(148, 163, 184, 0.65)';
-    ctx.textAlign = 'center';
-    [0, Math.floor(points.length / 2), points.length - 1].forEach((idx) => {
+    // X labels (edge-aligned so ends never clip)
+    ctx.fillStyle = 'rgba(148, 163, 184, 0.72)';
+    const labelSpecs = [
+      [0, 'left', pad.l],
+      [Math.floor(points.length / 2), 'center', pad.l + plotW / 2],
+      [points.length - 1, 'right', w - pad.r],
+    ];
+    labelSpecs.forEach(([idx, align, x]) => {
       const p = points[idx];
       if (!p) return;
-      const x = pad.l + (idx / Math.max(1, points.length - 1)) * plotW;
+      ctx.textAlign = align;
       ctx.fillText(fmtShortTs(p.interval || p.hour), x, h - 8);
     });
 
@@ -1100,14 +1123,8 @@ function drawTrafficChart(canvas, tipEl, points, opts = {}) {
     }
   }
 
-  // Smooth chart reveal
-  const t0 = performance.now();
-  function anim(now) {
-    const p = Math.min(1, (now - t0) / 420);
-    renderAt(-1, 1 - Math.pow(1 - p, 2));
-    if (p < 1) requestAnimationFrame(anim);
-  }
-  requestAnimationFrame(anim);
+  // Always render full 100% chart immediately so background tabs/snapshots never freeze mid-curve
+  renderAt(-1, 1);
 
   canvas.onmousemove = (ev) => {
     const r = canvas.getBoundingClientRect();
@@ -1635,6 +1652,7 @@ document.addEventListener('DOMContentLoaded', () => {
   $('refreshBtn').addEventListener('click', () => {
     STATE.snapshots.clear();
     STATE.cellTimelines.clear();
+    STATE.countUpDone = false;
     boot();
   });
   $('drawerClose').addEventListener('click', closeDrawer);
@@ -1677,10 +1695,14 @@ document.addEventListener('DOMContentLoaded', () => {
       closeCmdPalette();
     }
   });
+  let resizeTimer = null;
   window.addEventListener('resize', () => {
-    if (STATE.view === 'overview' || STATE.view === 'pulse' || STATE.view === 'traffic') {
-      renderView();
-    }
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      if (STATE.view === 'overview' || STATE.view === 'pulse' || STATE.view === 'traffic' || STATE.view === 'timeline') {
+        renderView();
+      }
+    }, 120);
   });
   boot();
 });

@@ -576,4 +576,5 @@ canvas.mini-topo { display: block; width: 100%; height: 230px; }
   .rail-foot { display: none; }
   .col-8, .col-7, .col-6, .col-5, .col-4, .col-3 { grid-column: span 12; }
   .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .kpi-strip .kpi-cell:last-child:nth-child(odd) { grid-column: span 2; }
 }
