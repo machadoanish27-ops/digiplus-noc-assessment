@@ -219,12 +219,35 @@ def test_api_handover_ref_normal_and_error_responses(tmp_path: Path, monkeypatch
     monkeypatch.setattr(api, "CANONICAL_DB", tmp_path / "outputs" / "canonical.sqlite")
 
     client = TestClient(api.app, raise_server_exceptions=False)
-    for route in ("/api/health", "/api/summary", "/api/incidents", "/api/sleeping-cells", "/api/cells", "/api/timeline", "/api/result"):
+    for route in (
+        "/api/health",
+        "/api/summary",
+        "/api/incidents",
+        "/api/sleeping-cells",
+        "/api/cells",
+        "/api/timeline",
+        "/api/traffic",
+        "/api/data-quality",
+        "/api/cells/MH0001-1/timeline",
+        "/api/change-request",
+        "/api/result",
+    ):
         r = client.get(route)
-        assert r.status_code == 200
+        assert r.status_code == 200, route
         assert r.json()["handover_ref"] == "NOC-5662"
 
-    # Error responses: 400 invalid filter, 404 unknown route, 503 missing result
+    # Cell timeline exposes distinct 'down', 'available', and 'missing' semantics
+    ct = client.get("/api/cells/MH0001-1/timeline").json()
+    assert ct["total_intervals"] == 576
+    assert ct["counts"]["down"] >= 4
+    assert ct["counts"]["available"] > 0
+
+    # Change request stays pending without fabricating A6/A7
+    cr = client.get("/api/change-request").json()
+    assert cr["status"] == "pending"
+    assert cr["A6"] is None and cr["A7"] is None
+
+    # Error responses: 400 invalid filter, 404 unknown route & unknown cell, 503 missing result
     r400 = client.get("/api/incidents?incident_type=invalid")
     assert r400.status_code == 400
     assert r400.json()["handover_ref"] == "NOC-5662"
@@ -232,6 +255,10 @@ def test_api_handover_ref_normal_and_error_responses(tmp_path: Path, monkeypatch
     r404 = client.get("/api/does-not-exist")
     assert r404.status_code == 404
     assert r404.json()["handover_ref"] == "NOC-5662"
+
+    r404_cell = client.get("/api/cells/UNKNOWN-99/timeline")
+    assert r404_cell.status_code == 404
+    assert r404_cell.json()["handover_ref"] == "NOC-5662"
 
     monkeypatch.setattr(api, "OUTPUT", tmp_path / "outputs" / "missing.json")
     r503 = client.get("/api/summary")
