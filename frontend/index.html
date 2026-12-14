@@ -3,10 +3,10 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>DigiPlus NOC Console · NOC-5662</title>
+  <title>DIGIPLUS NOC — Night Shift Handover · NOC-5662</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
+  <link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -23,20 +23,29 @@
         </div>
       </div>
 
-      <nav class="nav" id="navRail" aria-label="Primary">
-        <button class="nav-btn active" data-view="overview"><span class="nav-left"><span class="nav-idx">01</span>Overview</span></button>
+      <nav class="nav" id="navRail" aria-label="12-Screen NOC Hierarchy">
+        <div class="nav-section">Operations</div>
+        <button class="nav-btn active" data-view="overview"><span class="nav-left"><span class="nav-idx">01</span>Night Shift Handover</span></button>
         <button class="nav-btn" data-view="pulse"><span class="nav-left"><span class="nav-idx">02</span>Network Pulse</span><span class="badge mint" id="navCellsBadge">480</span></button>
-        <button class="nav-btn" data-view="incidents"><span class="nav-left"><span class="nav-idx">03</span>Incidents</span><span class="badge coral" id="navIncBadge">—</span></button>
+        <button class="nav-btn" data-view="incidents"><span class="nav-left"><span class="nav-idx">03</span>Incident Investigation</span><span class="badge coral" id="navIncBadge">—</span></button>
         <button class="nav-btn" data-view="sleeping"><span class="nav-left"><span class="nav-idx">04</span>Sleeping Cells</span><span class="badge violet" id="navSleepBadge">—</span></button>
-        <button class="nav-btn" data-view="traffic"><span class="nav-left"><span class="nav-idx">05</span>Traffic</span></button>
-        <button class="nav-btn" data-view="timeline"><span class="nav-left"><span class="nav-idx">06</span>Cell Timeline</span></button>
-        <button class="nav-btn" data-view="quality"><span class="nav-left"><span class="nav-idx">07</span>Data Quality</span><span class="badge mint">R1–R7</span></button>
-        <button class="nav-btn" data-view="change-request"><span class="nav-left"><span class="nav-idx">08</span>Change Request</span><span class="badge slate" id="navCrBadge">PENDING</span></button>
+
+        <div class="nav-section">Telemetry &amp; Audit</div>
+        <button class="nav-btn" data-view="traffic"><span class="nav-left"><span class="nav-idx">05</span>Traffic Analytics</span></button>
+        <button class="nav-btn" data-view="prb"><span class="nav-left"><span class="nav-idx">06</span>PRB Analytics</span><span class="badge indigo" id="navPrbBadge">—</span></button>
+        <button class="nav-btn" data-view="quality"><span class="nav-left"><span class="nav-idx">07</span>Data Quality Pipeline</span><span class="badge mint">R1–R7</span></button>
+        <button class="nav-btn" data-view="timeline"><span class="nav-left"><span class="nav-idx">08</span>Cell Detail Inspector</span></button>
+
+        <div class="nav-section">Control Plane</div>
+        <button class="nav-btn" data-view="change-request"><span class="nav-left"><span class="nav-idx">09</span>Change Request</span><span class="badge slate" id="navCrBadge">PENDING</span></button>
+        <button class="nav-btn" data-view="health"><span class="nav-left"><span class="nav-idx">10</span>System Health</span><span class="badge mint" id="navHealthBadge">OK</span></button>
+        <button class="nav-btn" data-view="sites"><span class="nav-left"><span class="nav-idx">11</span>Site Explorer</span><span class="badge slate" id="navSitesBadge">160</span></button>
+        <button class="nav-btn" data-view="config"><span class="nav-left"><span class="nav-idx">12</span>Analysis Config</span></button>
       </nav>
 
       <div class="rail-foot">
         <div class="micro">Dataset Window (UTC)</div>
-        <div id="windowTag" class="mono" style="color:var(--text-muted)">Loading…</div>
+        <div id="windowTag" class="mono" style="color:var(--text-secondary)">Loading…</div>
         <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px">
           <span>Command Palette</span>
           <span class="kbd">Ctrl K</span>
@@ -47,14 +56,14 @@
     <div class="main">
       <header class="topbar">
         <div class="topbar-left">
-          <span class="micro">Night Shift Handover</span>
+          <span class="micro" id="screenBreadcrumb">SCREEN 01 // OBSIDIAN TELEMETRY</span>
           <span style="color:var(--hairline-strong)">/</span>
-          <span id="viewTitle" class="view-title">Overview</span>
+          <span id="viewTitle" class="view-title">Night Shift Handover</span>
         </div>
         <div class="topbar-right">
           <span id="apiRefBadge" class="badge mint">handover_ref: NOC-5662</span>
           <button id="cmdBtn" class="cmd-trigger" type="button">
-            <span>Jump to cell, site, incident…</span>
+            <span>Jump to screen, site, cell, incident…</span>
             <span class="kbd">Ctrl K</span>
           </button>
           <button id="refreshBtn" class="btn sm" type="button">Sync</button>
@@ -85,7 +94,7 @@
   <!-- Command Palette -->
   <div id="cmdBackdrop" class="cmd-backdrop" role="dialog" aria-modal="true">
     <div class="cmd-box">
-      <input id="cmdInput" class="cmd-input" type="text" placeholder="Type a view, cell ID (e.g. MH2962-1), site ID, or incident…" autocomplete="off" />
+      <input id="cmdInput" class="cmd-input" type="text" placeholder="Type a screen (01–12), cell ID (e.g. MH2962-1), site ID, or incident…" autocomplete="off" />
       <div id="cmdResults" class="cmd-results"></div>
     </div>
   </div>
