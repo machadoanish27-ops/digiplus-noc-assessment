@@ -44,6 +44,11 @@ const STATE = {
   explorerSiteId: null,
   topoNodes: [],
   countUpDone: false,
+  renderGen: 0,
+  pulseLoopId: 0,
+  activeTimers: new Set(),
+  activeCleanups: [],
+  repaintFn: null,
 };
 
 const SCREEN_META = {
@@ -130,6 +135,26 @@ function showLoading() {
     </div>`;
 }
 
+function cleanupActiveView() {
+  if (STATE.pulseTimer) {
+    clearTimeout(STATE.pulseTimer);
+    clearInterval(STATE.pulseTimer);
+    STATE.pulseTimer = null;
+  }
+  STATE.pulseLoopId += 1;
+  STATE.pulsePlaying = false;
+  for (const tid of STATE.activeTimers) {
+    clearInterval(tid);
+    clearTimeout(tid);
+  }
+  STATE.activeTimers.clear();
+  while (STATE.activeCleanups.length) {
+    const fn = STATE.activeCleanups.pop();
+    try { fn(); } catch (_) {}
+  }
+  STATE.repaintFn = null;
+}
+
 function animateCountUp(el, target, decimals = 0, suffix = '') {
   if (!el || target == null) return;
   const finalStr = fmtNum(decimals === 0 ? Math.round(target) : Number(Number(target).toFixed(decimals)), decimals) + suffix;
@@ -146,9 +171,11 @@ function animateCountUp(el, target, decimals = 0, suffix = '') {
     el.textContent = fmtNum(decimals === 0 ? Math.round(val) : Number(val.toFixed(decimals)), decimals) + suffix;
     if (t >= 1) {
       clearInterval(timer);
+      STATE.activeTimers.delete(timer);
       el.textContent = finalStr;
     }
   }, 16);
+  STATE.activeTimers.add(timer);
 }
 
 /* ---------- Drawer ---------- */
@@ -515,7 +542,7 @@ function drawAreaChart(canvas, tipEl, points, opts = {}) {
 }
 
 /* ---------- Screen 01: Night Shift Handover (Canonical Stitch Hero Composition) ---------- */
-async function renderOverview() {
+async function renderOverview(renderGen = STATE.renderGen) {
   const r = STATE.result;
   const s = r.summary;
   const tr = STATE.traffic;
@@ -534,6 +561,7 @@ async function renderOverview() {
   const activeSleep = sleepList[STATE.ovSleepIdx] || sleepList[0];
   const ovSlot = series[STATE.ovSlotIdx];
   const ovSnap = ovSlot ? await ensureSnapshot(ovSlot.interval) : new Map();
+  if (renderGen !== STATE.renderGen || STATE.view !== 'overview') return;
 
   const expected = dq?.expected_total_slots || s.canonical_rows;
   const availPct = expected ? (((s.canonical_rows - s.down_intervals) / expected) * 100) : 0;
@@ -766,18 +794,24 @@ async function renderOverview() {
   }
   paintOvTopo();
   drawAreaChart($('ovChart'), $('ovTooltip'), series, { height: 170 });
+  STATE.repaintFn = () => {
+    if ($('ovTopoCanvas')) paintOvTopo();
+    if ($('ovChart')) drawAreaChart($('ovChart'), $('ovTooltip'), series, { height: 170 });
+  };
 
   $('ovScrubber').addEventListener('input', async (e) => {
     STATE.ovSlotIdx = Number(e.target.value);
     const slot = series[STATE.ovSlotIdx];
     if (!slot) return;
     $('ovScrubTime').textContent = fmtTs(slot.interval);
-    currentSnap = await ensureSnapshot(slot.interval);
+    const snap = await ensureSnapshot(slot.interval);
+    if (renderGen !== STATE.renderGen || STATE.view !== 'overview') return;
+    currentSnap = snap;
     paintOvTopo();
   });
 
   if ($('ovResetFocus')) {
-    $('ovResetFocus').addEventListener('click', () => { STATE.ovFocusSite = null; renderOverview(); });
+    $('ovResetFocus').addEventListener('click', () => { STATE.ovFocusSite = null; renderView(); });
   }
   $('stage').querySelectorAll('[data-ov-inc]').forEach((b) =>
     b.addEventListener('click', () => {
@@ -788,11 +822,11 @@ async function renderOverview() {
         const idx = series.findIndex((x) => x.interval === picked.start);
         if (idx >= 0) STATE.ovSlotIdx = idx;
       }
-      renderOverview();
+      renderView();
     })
   );
   $('stage').querySelectorAll('[data-ov-sleep]').forEach((b) =>
-    b.addEventListener('click', () => { STATE.ovSleepIdx = Number(b.dataset.ovSleep); renderOverview(); })
+    b.addEventListener('click', () => { STATE.ovSleepIdx = Number(b.dataset.ovSleep); renderView(); })
   );
 
   const ovCanvas = $('ovTopoCanvas');
@@ -828,7 +862,7 @@ async function renderOverview() {
 }
 
 /* ---------- Screen 02: Network Pulse Explorer (Stitch 12-Col Workspace) ---------- */
-async function renderPulse() {
+async function renderPulse(renderGen = STATE.renderGen) {
   const series = STATE.traffic?.series_5min || [];
   if (!series.length) { $('stage').innerHTML = `<div class="empty-state">No timeline intervals available.</div>`; return; }
   if (STATE.pulseIdx >= series.length) STATE.pulseIdx = series.length - 1;
@@ -929,12 +963,18 @@ async function renderPulse() {
   `;
 
   let currentSnap = new Map();
+  let paintSeq = 0;
   async function paint() {
+    const seq = ++paintSeq;
     const slot = series[STATE.pulseIdx];
     if (!slot) return;
-    $('pulseTsLabel').textContent = fmtTs(slot.interval);
-    currentSnap = await ensureSnapshot(slot.interval);
-    const counts = drawTopology($('pulseCanvas'), currentSnap, {
+    if ($('pulseTsLabel')) $('pulseTsLabel').textContent = fmtTs(slot.interval);
+    const snap = await ensureSnapshot(slot.interval);
+    if (renderGen !== STATE.renderGen || STATE.view !== 'pulse' || seq !== paintSeq) return;
+    currentSnap = snap;
+    const canvasEl = $('pulseCanvas');
+    if (!canvasEl) return;
+    const counts = drawTopology(canvasEl, currentSnap, {
       filter: STATE.pulseFilter,
       vendor: STATE.pulseVendor,
       cluster: STATE.pulseCluster,
@@ -967,46 +1007,80 @@ async function renderPulse() {
   }
 
   await paint();
+  if (renderGen !== STATE.renderGen || STATE.view !== 'pulse') return;
+  STATE.repaintFn = () => { if ($('pulseCanvas')) paint(); };
+
+  function stopPulsePlayback() {
+    if (STATE.pulseTimer) {
+      clearTimeout(STATE.pulseTimer);
+      STATE.pulseTimer = null;
+    }
+    STATE.pulseLoopId += 1;
+    STATE.pulsePlaying = false;
+    const btn = $('pulsePlayBtn');
+    if (btn) { btn.textContent = 'Play'; btn.classList.remove('active'); }
+  }
+
+  function schedulePulseStep(loopId) {
+    STATE.pulseTimer = setTimeout(async () => {
+      if (!STATE.pulsePlaying || STATE.view !== 'pulse' || renderGen !== STATE.renderGen || loopId !== STATE.pulseLoopId) {
+        return;
+      }
+      STATE.pulseIdx = (STATE.pulseIdx + 1) % series.length;
+      const sl = $('pulseSlider');
+      if (sl) sl.value = STATE.pulseIdx;
+      await paint();
+      if (STATE.pulsePlaying && STATE.view === 'pulse' && renderGen === STATE.renderGen && loopId === STATE.pulseLoopId) {
+        schedulePulseStep(loopId);
+      }
+    }, 360);
+  }
 
   $('zoomInBtn').addEventListener('click', () => { STATE.pulseZoom = Math.min(2.6, STATE.pulseZoom + 0.25); paint(); });
-  $('zoomOutBtn').addEventListener('click', () => { STATE.pulseZoom = Math.max(1, STATE.pulseZoom - 0.25); paint(); });
+  $('zoomOutBtn').addEventListener('click', () => {
+    STATE.pulseZoom = Math.max(1, STATE.pulseZoom - 0.25);
+    if (STATE.pulseZoom === 1) { STATE.pulsePanX = 0; STATE.pulsePanY = 0; }
+    paint();
+  });
   $('resetZoomBtn').addEventListener('click', () => {
+    stopPulsePlayback();
     STATE.pulseZoom = 1; STATE.pulsePanX = 0; STATE.pulsePanY = 0;
     STATE.selectedSiteId = null; STATE.selectedCellId = null;
     STATE.pulseFilter = 'all'; STATE.pulseVendor = 'all'; STATE.pulseCluster = 'all'; STATE.pulseSite = 'all'; STATE.pulseSearch = '';
-    renderPulse();
+    renderView();
   });
 
-  $('pulseSlider').addEventListener('input', async (e) => { STATE.pulseIdx = Number(e.target.value); await paint(); });
+  $('pulseSlider').addEventListener('input', async (e) => {
+    stopPulsePlayback();
+    STATE.pulseIdx = Number(e.target.value);
+    await paint();
+  });
   $('pulsePlayBtn').addEventListener('click', () => {
-    STATE.pulsePlaying = !STATE.pulsePlaying;
-    $('pulsePlayBtn').textContent = STATE.pulsePlaying ? 'Pause' : 'Play';
-    $('pulsePlayBtn').classList.toggle('active', STATE.pulsePlaying);
     if (STATE.pulsePlaying) {
-      STATE.pulseTimer = setInterval(async () => {
-        if (STATE.view !== 'pulse') { clearInterval(STATE.pulseTimer); STATE.pulsePlaying = false; return; }
-        STATE.pulseIdx = (STATE.pulseIdx + 1) % series.length;
-        const sl = $('pulseSlider');
-        if (sl) sl.value = STATE.pulseIdx;
-        await paint();
-      }, 320);
-    } else clearInterval(STATE.pulseTimer);
+      stopPulsePlayback();
+    } else {
+      STATE.pulsePlaying = true;
+      const loopId = ++STATE.pulseLoopId;
+      $('pulsePlayBtn').textContent = 'Pause';
+      $('pulsePlayBtn').classList.add('active');
+      schedulePulseStep(loopId);
+    }
   });
 
   if ($('jumpUnplanned')) $('jumpUnplanned').addEventListener('click', () => {
     const idx = series.findIndex((x) => x.interval === firstUnplanned.start);
-    if (idx >= 0) { STATE.pulseIdx = idx; STATE.selectedSiteId = firstUnplanned.site_id; renderPulse(); }
+    if (idx >= 0) { STATE.pulseIdx = idx; STATE.selectedSiteId = firstUnplanned.site_id; renderView(); }
   });
   if ($('jumpPlanned')) $('jumpPlanned').addEventListener('click', () => {
     const idx = series.findIndex((x) => x.interval === firstPlanned.start);
-    if (idx >= 0) { STATE.pulseIdx = idx; STATE.selectedSiteId = firstPlanned.site_id; renderPulse(); }
+    if (idx >= 0) { STATE.pulseIdx = idx; STATE.selectedSiteId = firstPlanned.site_id; renderView(); }
   });
   if ($('jumpSleeping')) $('jumpSleeping').addEventListener('click', () => {
     const idx = series.findIndex((x) => x.interval === firstSleeping.interval);
-    if (idx >= 0) { STATE.pulseIdx = idx; STATE.selectedCellId = firstSleeping.cell_id; STATE.selectedSiteId = firstSleeping.site_id; renderPulse(); }
+    if (idx >= 0) { STATE.pulseIdx = idx; STATE.selectedCellId = firstSleeping.cell_id; STATE.selectedSiteId = firstSleeping.site_id; renderView(); }
   });
   if ($('clearFocusBtn')) $('clearFocusBtn').addEventListener('click', () => {
-    STATE.selectedSiteId = null; STATE.selectedCellId = null; renderPulse();
+    STATE.selectedSiteId = null; STATE.selectedCellId = null; renderView();
   });
 
   $('pulseStatePills').querySelectorAll('[data-pf]').forEach((btn) =>
@@ -1017,7 +1091,7 @@ async function renderPulse() {
     })
   );
   $('pulseVendorSel').addEventListener('change', async (e) => { STATE.pulseVendor = e.target.value; await paint(); });
-  $('pulseClusterSel').addEventListener('change', (e) => { STATE.pulseCluster = e.target.value; STATE.pulseSite = 'all'; renderPulse(); });
+  $('pulseClusterSel').addEventListener('change', (e) => { STATE.pulseCluster = e.target.value; STATE.pulseSite = 'all'; renderView(); });
   $('pulseSiteSel').addEventListener('change', async (e) => {
     STATE.pulseSite = e.target.value;
     STATE.selectedSiteId = e.target.value === 'all' ? null : e.target.value;
@@ -1029,6 +1103,17 @@ async function renderPulse() {
   const tip = $('pulseTooltip');
   const sleepingSet = new Set((STATE.result?.A5) || []);
   const plannedIncidents = buildPlannedLookup();
+
+  let dragging = false, dragMoved = false, dragStartX = 0, dragStartY = 0, startPanX = 0, startPanY = 0;
+  canvas.addEventListener('mousedown', (ev) => {
+    if (STATE.pulseZoom <= 1) return;
+    dragging = true; dragMoved = false;
+    dragStartX = ev.clientX; dragStartY = ev.clientY;
+    startPanX = STATE.pulsePanX; startPanY = STATE.pulsePanY;
+  });
+  const onWinMouseUp = () => { dragging = false; };
+  window.addEventListener('mouseup', onWinMouseUp);
+  STATE.activeCleanups.push(() => window.removeEventListener('mouseup', onWinMouseUp));
 
   function findNodeAt(ev) {
     const rect = canvas.getBoundingClientRect();
@@ -1048,6 +1133,15 @@ async function renderPulse() {
   }
 
   canvas.addEventListener('mousemove', (ev) => {
+    if (dragging) {
+      const dx = ev.clientX - dragStartX;
+      const dy = ev.clientY - dragStartY;
+      if (Math.abs(dx) > 3 || Math.abs(dy) > 3) dragMoved = true;
+      STATE.pulsePanX = startPanX + dx;
+      STATE.pulsePanY = startPanY + dy;
+      paint();
+      return;
+    }
     const { node, mx, my, rect } = findNodeAt(ev);
     if (!node) { tip.style.display = 'none'; return; }
     const row = currentSnap.get(node.cell_id);
@@ -1066,11 +1160,13 @@ async function renderPulse() {
   canvas.addEventListener('mouseleave', () => { tip.style.display = 'none'; });
 
   canvas.addEventListener('click', async (ev) => {
+    if (dragMoved) { dragMoved = false; return; }
     const { node } = findNodeAt(ev);
     if (!node) return;
     STATE.selectedCellId = node.cell_id;
     STATE.selectedSiteId = node.site_id;
     await paint();
+    if (renderGen !== STATE.renderGen || STATE.view !== 'pulse') return;
     const row = currentSnap.get(node.cell_id);
     const st = classifyNodeState(node, row, sleepingSet, plannedIncidents);
     const siteCells = cellsList.filter((c) => c.site_id === node.site_id);
@@ -1107,7 +1203,7 @@ async function renderPulse() {
 }
 
 /* ---------- Screen 03: Incident Investigation (Stitch 3-Col Forensic Cockpit + 5-Min Telemetry Strips) ---------- */
-async function renderIncidents() {
+async function renderIncidents(renderGen = STATE.renderGen) {
   const hasPostCr = STATE.changeReq?.status === 'completed' && Array.isArray(STATE.changeReq.post_cr_incidents);
   const baseAll = STATE.result?.incidents || [];
   const postAll = hasPostCr ? STATE.changeReq.post_cr_incidents : [];
@@ -1317,6 +1413,7 @@ async function renderIncidents() {
   }
 
   const timelines = await Promise.all(sel.cell_ids.map((cid) => ensureCellTimeline(cid)));
+  if (renderGen !== STATE.renderGen || STATE.view !== 'incidents') return;
   const stripsEl = $('incStripsBody');
   if (!stripsEl) return;
 
@@ -1345,7 +1442,7 @@ async function renderIncidents() {
 }
 
 /* ---------- Screen 04: Sleeping Cell Intelligence (Stitch Day 1 vs Day 2 Comparison) ---------- */
-async function renderSleeping() {
+async function renderSleeping(renderGen = STATE.renderGen) {
   const data = STATE.sleeping || { sleeping_cells: [], excluded_decommissioned: [], method: '' };
   const list = data.sleeping_cells || [];
   const decomm = data.excluded_decommissioned || [];
@@ -1529,6 +1626,7 @@ async function renderSleeping() {
 
   if (sel) {
     const tl = await ensureCellTimeline(sel.cell_id);
+    if (renderGen !== STATE.renderGen || STATE.view !== 'sleeping') return;
     const d1El = $('sleepD1Bars');
     const d2El = $('sleepD2Bars');
     if (tl?.slots && d1El && d2El) {
@@ -1666,6 +1764,7 @@ function renderTraffic() {
   `;
 
   drawAreaChart($('trChart'), $('trTooltip'), pts, { height: 310, showPrb: STATE.showPrbOverlay });
+  STATE.repaintFn = () => { if ($('trChart')) drawAreaChart($('trChart'), $('trTooltip'), pts, { height: 310, showPrb: STATE.showPrbOverlay }); };
   $('stage').querySelectorAll('.hod-col').forEach((el) =>
     el.addEventListener('mouseenter', () => {
       $('hodHoverReadout').textContent = `${el.dataset.hod} UTC · Day 1: ${el.dataset.d1} GB · Day 2: ${el.dataset.d2} GB`;
@@ -1875,6 +1974,16 @@ function renderPrb() {
       <div class="mono">Traffic: ${fmtNum(p.traffic_gb, 2)} GB</div>
     `,
   });
+  STATE.repaintFn = () => {
+    if ($('prbTimeChart')) {
+      drawAreaChart($('prbTimeChart'), $('prbTimeTip'), slots, {
+        height: 210,
+        maxY: 100,
+        getVal: (p) => p.avg_prb_pct || 0,
+        color: COLORS.indigoBright,
+      });
+    }
+  };
 }
 
 /* ---------- Screen 07: Data Quality Pipeline (Stitch Refined Variant 3) ---------- */
@@ -2054,7 +2163,7 @@ function renderQuality() {
 }
 
 /* ---------- Screen 08: Cell Detail Inspector (Stitch 576-Slot Matrix + Aligned 5-Metric Telemetry) ---------- */
-async function renderTimeline() {
+async function renderTimeline(renderGen = STATE.renderGen) {
   const cells = STATE.result?.cells || [];
   if (!cells.length) { $('stage').innerHTML = `<div class="empty-state">No cells loaded.</div>`; return; }
   if (!STATE.timelineCellId) STATE.timelineCellId = (STATE.result?.A5 || [])[0] || cells[0].cell_id;
@@ -2089,6 +2198,7 @@ async function renderTimeline() {
   );
 
   const data = await ensureCellTimeline(STATE.timelineCellId);
+  if (renderGen !== STATE.renderGen || STATE.view !== 'timeline') return;
   if (!data) { $('tlBody').innerHTML = `<div class="empty-state">Cell timeline unavailable.</div>`; return; }
   const c = data.cell;
   const cnt = data.counts;
@@ -2811,28 +2921,35 @@ function renderConfig() {
 /* ---------- Navigation & Command Palette ---------- */
 async function renderView() {
   if (!STATE.result) return;
+  cleanupActiveView();
+  const renderGen = ++STATE.renderGen;
   const meta = SCREEN_META[STATE.view] || ['SCREEN', 'NOC Console'];
   $('screenBreadcrumb').textContent = meta[0];
   $('viewTitle').textContent = meta[1];
   $('navRail').querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.view === STATE.view));
 
-  if (STATE.view === 'overview') await renderOverview();
-  else if (STATE.view === 'pulse') await renderPulse();
-  else if (STATE.view === 'incidents') await renderIncidents();
-  else if (STATE.view === 'sleeping') await renderSleeping();
+  if (STATE.view === 'overview') await renderOverview(renderGen);
+  else if (STATE.view === 'pulse') await renderPulse(renderGen);
+  else if (STATE.view === 'incidents') await renderIncidents(renderGen);
+  else if (STATE.view === 'sleeping') await renderSleeping(renderGen);
   else if (STATE.view === 'traffic') renderTraffic();
   else if (STATE.view === 'prb') renderPrb();
   else if (STATE.view === 'quality') renderQuality();
-  else if (STATE.view === 'timeline') await renderTimeline();
+  else if (STATE.view === 'timeline') await renderTimeline(renderGen);
   else if (STATE.view === 'change-request') renderChangeRequest();
   else if (STATE.view === 'health') renderHealth();
   else if (STATE.view === 'sites') renderSites();
   else if (STATE.view === 'config') renderConfig();
 }
 
-function navigate(view) {
-  if (STATE.pulseTimer && view !== 'pulse') { clearInterval(STATE.pulseTimer); STATE.pulsePlaying = false; }
+function navigate(view, updateHash = true) {
+  if (!SCREEN_META[view]) view = 'overview';
+  cleanupActiveView();
   STATE.view = view;
+  if (updateHash && window.location.hash !== `#${view}`) {
+    try { history.replaceState(null, '', `#${view}`); } catch (_) { window.location.hash = `#${view}`; }
+  }
+  window.scrollTo(0, 0);
   renderView();
 }
 
@@ -2911,6 +3028,10 @@ function renderCmdResults(q) {
 
 /* ---------- Boot ---------- */
 async function boot() {
+  cleanupActiveView();
+  const bootGen = ++STATE.renderGen;
+  const hashView = window.location.hash.replace(/^#/, '');
+  if (SCREEN_META[hashView]) STATE.view = hashView;
   showLoading();
   try {
     const [health, result, traffic, quality, sleeping, changeReq, receipt] = await Promise.all([
@@ -2922,6 +3043,7 @@ async function boot() {
       apiGet('/api/change-request'),
       apiGet('/api/receipt', true),
     ]);
+    if (bootGen !== STATE.renderGen) return;
     STATE.health = health;
     STATE.result = result;
     STATE.traffic = traffic;
@@ -2990,12 +3112,16 @@ document.addEventListener('DOMContentLoaded', () => {
       else openCmdPalette();
     } else if (e.key === 'Escape') { closeDrawer(); closeCmdPalette(); }
   });
+  window.addEventListener('hashchange', () => {
+    const hv = window.location.hash.replace(/^#/, '');
+    if (SCREEN_META[hv] && hv !== STATE.view) navigate(hv, false);
+  });
   let resizeTimer = null;
   window.addEventListener('resize', () => {
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
-      if (['overview', 'pulse', 'traffic', 'prb', 'timeline'].includes(STATE.view)) renderView();
-    }, 120);
+      if (typeof STATE.repaintFn === 'function') STATE.repaintFn();
+    }, 140);
   });
   boot();
 });
