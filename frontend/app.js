@@ -915,7 +915,7 @@ async function renderPulse(renderGen = STATE.renderGen) {
   const firstSleeping = (STATE.result?.sleeping_cells || [])[0];
 
   $('stage').innerHTML = `
-    <div class="screen-header">
+    <div class="screen-header pulse-header">
       <div>
         <div class="micro" style="color:var(--indigo-bright)">SCREEN 02 · LIVE TELEMETRY</div>
         <h1 class="headline-lg" style="margin:4px 0 2px">NETWORK PULSE</h1>
@@ -933,14 +933,14 @@ async function renderPulse(renderGen = STATE.renderGen) {
       </div>
     </div>
 
-    <div class="grid-12">
+    <div class="grid-12 pulse-workspace">
       <!-- Left 2 Cols: Network State Summary -->
-      <aside class="panel lowest col-2" style="display:flex;flex-direction:column;justify-content:space-between;padding:16px">
+      <aside class="panel lowest col-2 pulse-state-panel">
         <div>
-          <div class="label-tech" style="margin-bottom:14px">NETWORK STATE</div>
-          <div id="pulseStateSidebar" style="display:flex;flex-direction:column;gap:10px"></div>
+          <div class="label-tech" style="margin-bottom:12px">NETWORK STATE</div>
+          <div id="pulseStateSidebar" class="pulse-state-rows"></div>
         </div>
-        <div style="margin-top:24px;padding-top:14px;border-top:1px solid var(--hairline)">
+        <div class="pulse-avail-block">
           <div class="micro">AVAILABILITY INDEX</div>
           <div id="pulseAvailIdx" class="headline-lg mono" style="margin-top:4px;color:var(--mint)">—</div>
           <div class="micro" style="margin-top:4px;color:var(--indigo-bright)">${fmtNum(cellsList.length)} CELLS POLLED</div>
@@ -948,14 +948,14 @@ async function renderPulse(renderGen = STATE.renderGen) {
       </aside>
 
       <!-- Main 10 Cols: Controls + 480-Cell Constellation -->
-      <div class="panel col-10">
-        <div class="toolbar">
+      <div class="panel col-10 pulse-topo-panel">
+        <div class="pulse-scrub-row">
           <button id="pulsePlayBtn" class="btn sm ${STATE.pulsePlaying ? 'active' : ''}">${STATE.pulsePlaying ? 'Pause' : 'Play'}</button>
           <input id="pulseSlider" type="range" min="0" max="${series.length - 1}" value="${STATE.pulseIdx}" style="flex:1;min-width:160px" />
-          <span id="pulseTsLabel" class="mono" style="font-size:12px;min-width:140px;color:var(--indigo-bright)"></span>
+          <span id="pulseTsLabel" class="mono" style="font-size:12px;min-width:140px;text-align:right;color:var(--indigo-bright)"></span>
         </div>
 
-        <div class="toolbar">
+        <div class="pulse-filter-row">
           <div style="display:flex;gap:5px;flex-wrap:wrap" id="pulseStatePills">
             ${[
               ['all', 'All'],
@@ -980,13 +980,13 @@ async function renderPulse(renderGen = STATE.renderGen) {
             <option value="all">Site: All</option>
             ${sites.map((sid) => `<option value="${esc(sid)}" ${STATE.pulseSite === sid ? 'selected' : ''}>${esc(sid)}</option>`).join('')}
           </select>
-          <input id="pulseSearch" class="input" type="search" placeholder="Filter cell / site…" value="${esc(STATE.pulseSearch)}" style="width:150px" />
+          <input id="pulseSearch" class="input" type="search" placeholder="Filter cell / site…" value="${esc(STATE.pulseSearch)}" style="flex:1;min-width:120px;max-width:185px" />
         </div>
 
-        <div class="canvas-wrap"><canvas id="pulseCanvas" class="topo"></canvas><div id="pulseTooltip" class="tooltip"></div></div>
+        <div class="pulse-canvas-wrap"><canvas id="pulseCanvas" class="pulse-topo"></canvas><div id="pulseTooltip" class="tooltip"></div></div>
 
-        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-top:12px">
-          <div class="legend" style="margin-top:0">
+        <div class="pulse-footer">
+          <div class="legend">
             <span class="legend-item"><span class="swatch" style="background:var(--mint)"></span>Healthy</span>
             <span class="legend-item"><span class="swatch" style="background:var(--coral)"></span>Incident</span>
             <span class="legend-item"><span class="swatch" style="background:var(--blue)"></span>Maintenance</span>
@@ -1022,6 +1022,7 @@ async function renderPulse(renderGen = STATE.renderGen) {
       selectedCell: STATE.selectedCellId,
       selectedSite: STATE.selectedSiteId,
       focusDim: Boolean(STATE.selectedSiteId),
+      compactGrid: true,
       zoom: STATE.pulseZoom,
       panX: STATE.pulsePanX,
       panY: STATE.pulsePanY,
@@ -1036,7 +1037,7 @@ async function renderPulse(renderGen = STATE.renderGen) {
       ['Missing', counts.missing, COLORS.slate],
       ['Decomm', counts.decommissioned, COLORS.violet],
     ].map(([lbl, cnt, col]) => `
-      <div style="border-top:1px solid var(--hairline);padding-top:8px;display:flex;justify-content:space-between;align-items:center">
+      <div class="pulse-state-row">
         <span style="display:flex;align-items:center;gap:7px;font-size:12px"><span style="width:6px;height:6px;border-radius:50%;background:${col}"></span>${lbl}</span>
         <span class="mono" style="font-weight:600">${cnt}</span>
       </div>
@@ -1164,7 +1165,9 @@ async function renderPulse(renderGen = STATE.renderGen) {
     const sy = rect.height / 540;
     let best = null, bestDist = 144;
     for (const n of STATE.topoNodes || []) {
-      const dx = n.x * sx - mx, dy = n.y * sy - my;
+      const nx = n._px != null ? n._px : n.x * sx;
+      const ny = n._py != null ? n._py : n.y * sy;
+      const dx = nx - mx, dy = ny - my;
       const d2 = dx * dx + dy * dy;
       if (d2 < bestDist) { bestDist = d2; best = n; }
     }

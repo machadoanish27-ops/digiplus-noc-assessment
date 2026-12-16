@@ -612,6 +612,85 @@ canvas.ov-topo {
 }
 .ov-scrubber-bar .micro { line-height: 1; }
 .ov-scrubber-bar input[type="range"] { margin: 0; }
+
+/* Screen 02: Network Pulse Workspace Refinements */
+.pulse-header {
+  padding-bottom: 14px;
+  margin-bottom: 16px;
+}
+.pulse-workspace {
+  align-items: stretch;
+  gap: 16px;
+}
+.pulse-state-panel {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 16px 18px 18px;
+}
+.pulse-state-rows {
+  display: flex;
+  flex-direction: column;
+}
+.pulse-state-row {
+  border-top: 1px solid var(--hairline);
+  padding: 9px 0;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.pulse-state-row:last-child { border-bottom: 1px solid var(--hairline); }
+.pulse-avail-block {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--hairline);
+}
+.pulse-topo-panel {
+  padding: 16px 20px 18px;
+  display: flex;
+  flex-direction: column;
+}
+.pulse-scrub-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+.pulse-scrub-row input[type="range"] { margin: 0; }
+.pulse-filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+.pulse-filter-row .btn.sm { padding: 4px 7px; font-size: 10.5px; }
+.pulse-filter-row select,
+.pulse-filter-row .input { padding: 4px 8px; font-size: 11px; }
+.pulse-canvas-wrap {
+  position: relative;
+  background: #07080c;
+  border: 1px solid rgba(37, 42, 52, 0.78);
+  border-radius: 6px;
+  overflow: hidden;
+}
+canvas.pulse-topo {
+  display: block;
+  width: 100%;
+  height: clamp(330px, 44vh, 415px);
+  cursor: crosshair;
+}
+.pulse-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding-top: 13px;
+  line-height: 1.2;
+}
+.pulse-footer .legend { margin-top: 0; gap: 10px; font-size: 10.5px; }
 .col-6, .col-9, .col-10, .col-2 { min-width: 0; }
 .col-10 { grid-column: span 10; }
 .col-9 { grid-column: span 9; }
