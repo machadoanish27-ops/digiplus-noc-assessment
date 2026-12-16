@@ -320,13 +320,43 @@ function drawTopology(canvas, snapMap, opts = {}) {
   const sleepingSet = new Set((STATE.result?.A5) || []);
   const plannedIncidents = buildPlannedLookup();
 
+  let compactCenterMap = null;
+  let compactIsoScale = 1;
+  if (opts.compactGrid) {
+    const cList = STATE.clusterCenters || [];
+    const cols = cList.length === 8 ? 4 : Math.max(1, Math.ceil(Math.sqrt(cList.length)));
+    const rows = Math.max(1, Math.ceil(cList.length / cols));
+    const padX = Math.max(76, w / (cols * 2));
+    const padY = Math.max(58, h / (rows * 2));
+    const stepX = cols > 1 ? (w - padX * 2) / (cols - 1) : 0;
+    const stepY = rows > 1 ? (h - padY * 2) / (rows - 1) : 0;
+    compactIsoScale = Math.min(
+      (cols > 1 ? stepX : w) * 0.34 / 70,
+      (rows > 1 ? stepY : h) * 0.34 / 70
+    );
+    compactCenterMap = new Map();
+    cList.forEach((cc, ci) => {
+      const gx = ci % cols;
+      const gy = Math.floor(ci / cols);
+      compactCenterMap.set(cc.cluster, {
+        x: cols === 1 ? w / 2 : padX + gx * stepX,
+        y: rows === 1 ? h / 2 : padY + gy * stepY,
+      });
+    });
+  }
+
   ctx.lineWidth = 1;
   for (const sa of STATE.siteAnchors || []) {
     if (opts.cluster && opts.cluster !== 'all' && sa.cluster !== opts.cluster) continue;
     ctx.strokeStyle = opts.selectedSite === sa.site_id ? 'rgba(129, 120, 255, 0.6)' : 'rgba(108, 99, 255, 0.14)';
+    const gc = compactCenterMap ? compactCenterMap.get(sa.cluster) : null;
+    const cx0 = gc ? gc.x : sa.cx * sx;
+    const cy0 = gc ? gc.y : sa.cy * sy;
+    const x1 = gc ? gc.x + (sa.x - sa.cx) * compactIsoScale : sa.x * sx;
+    const y1 = gc ? gc.y + (sa.y - sa.cy) * compactIsoScale : sa.y * sy;
     ctx.beginPath();
-    ctx.moveTo(sa.cx * sx, sa.cy * sy);
-    ctx.lineTo(sa.x * sx, sa.y * sy);
+    ctx.moveTo(cx0, cy0);
+    ctx.lineTo(x1, y1);
     ctx.stroke();
   }
 
@@ -335,8 +365,11 @@ function drawTopology(canvas, snapMap, opts = {}) {
     ctx.textAlign = 'center';
     for (const cc of STATE.clusterCenters || []) {
       if (opts.cluster && opts.cluster !== 'all' && cc.cluster !== opts.cluster) continue;
-      ctx.fillStyle = 'rgba(167, 175, 191, 0.55)';
-      ctx.fillText(cc.cluster, cc.x * sx, cc.y * sy + 4);
+      const gc = compactCenterMap ? compactCenterMap.get(cc.cluster) : null;
+      const lx = gc ? gc.x : cc.x * sx;
+      const ly = gc ? gc.y : cc.y * sy;
+      ctx.fillStyle = 'rgba(167, 175, 191, 0.62)';
+      ctx.fillText(cc.cluster, lx, ly + 3.5);
     }
   }
 
@@ -356,10 +389,13 @@ function drawTopology(canvas, snapMap, opts = {}) {
     const focusMatch = !opts.selectedSite || node.site_id === opts.selectedSite;
     const active = clusterMatch && vendorMatch && siteMatch && filterMatch && searchMatch && (opts.focusDim ? focusMatch : true);
 
-    const x = node.x * sx;
-    const y = node.y * sy;
+    const gc = compactCenterMap ? compactCenterMap.get(node.cluster) : null;
+    const x = gc ? gc.x + (node.x - node.cx) * compactIsoScale : node.x * sx;
+    const y = gc ? gc.y + (node.y - node.cy) * compactIsoScale : node.y * sy;
+    node._px = x;
+    node._py = y;
     const isSelected = opts.selectedCell === node.cell_id || opts.selectedSite === node.site_id;
-    const r = (opts.mini ? 2.6 : 3.4) + (isSelected ? 2.0 : 0);
+    const r = (opts.mini ? 2.6 : opts.compactGrid ? 3.1 : 3.4) + (isSelected ? 1.8 : 0);
 
     ctx.save();
     ctx.globalAlpha = active ? 1 : 0.14;
@@ -620,11 +656,11 @@ async function renderOverview(renderGen = STATE.renderGen) {
     </section>
 
     <!-- 2. Signature Visual: Network Pulse 480-Cell Constellation + UTC Scrubber -->
-    <section class="hairline-band panel atmospheric" style="margin-bottom:22px">
-      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:14px">
-        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:16px">
+    <section class="panel atmospheric ov-pulse-panel">
+      <div class="ov-pulse-head">
+        <div class="ov-pulse-title-group">
           <span class="label-tech" style="color:var(--text)">NETWORK PULSE · ${fmtNum(s.cells)}-CELL CONSTELLATION</span>
-          <div id="ovPulseLegend" class="legend" style="margin-top:0"></div>
+          <div id="ovPulseLegend" class="legend"></div>
         </div>
         <div style="display:flex;align-items:center;gap:8px">
           ${STATE.ovFocusSite ? `<span class="badge indigo">FOCUSED: ${esc(STATE.ovFocusSite)}</span><button class="btn sm" id="ovResetFocus">RESET VIEW</button>` : ''}
@@ -632,27 +668,27 @@ async function renderOverview(renderGen = STATE.renderGen) {
         </div>
       </div>
 
-      <div class="canvas-wrap">
-        <canvas id="ovTopoCanvas" style="display:block;width:100%;height:340px;cursor:crosshair"></canvas>
+      <div class="ov-canvas-wrap">
+        <canvas id="ovTopoCanvas" class="ov-topo"></canvas>
         <div id="ovTopoTip" class="tooltip"></div>
       </div>
 
-      <div style="display:flex;align-items:center;gap:16px;margin-top:14px;flex-wrap:wrap">
+      <div class="ov-scrubber-bar">
         <div style="display:flex;align-items:center;gap:10px;min-width:195px">
           <span class="micro">UTC WINDOW</span>
-          <span id="ovScrubTime" class="mono" style="font-size:12px;color:var(--indigo-bright)">${ovSlot ? fmtTs(ovSlot.interval) : '—'}</span>
+          <span id="ovScrubTime" class="mono" style="font-size:12px;color:var(--indigo-bright);line-height:1">${ovSlot ? fmtTs(ovSlot.interval) : '—'}</span>
         </div>
         <div style="flex:1;display:flex;align-items:center;gap:10px;min-width:220px">
           <span class="micro">${series.length ? fmtShortTs(series[0].interval) : '00:00'}</span>
           <input id="ovScrubber" type="range" min="0" max="${Math.max(0, series.length - 1)}" value="${STATE.ovSlotIdx}" style="flex:1" />
           <span class="micro">${series.length ? fmtShortTs(series[series.length - 1].interval) : '23:55'}</span>
         </div>
-        <span class="mono" style="font-size:11px;color:var(--mint)">${availPct.toFixed(2)}% slot availability</span>
+        <span class="mono" style="font-size:11px;color:var(--mint);line-height:1">${availPct.toFixed(2)}% slot availability</span>
       </div>
     </section>
 
     <!-- 3 & 4. Asymmetric 7/5 Incident Evidence & Sleeping Cell Intelligence -->
-    <section class="grid-12" style="padding-bottom:22px;border-bottom:1px solid var(--hairline);margin-bottom:20px">
+    <section class="grid-12" style="padding-bottom:24px;border-bottom:1px solid var(--hairline);margin-bottom:24px">
       <div class="panel col-7">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:16px;flex-wrap:wrap">
           <div style="display:flex;align-items:center;gap:8px">
@@ -783,6 +819,7 @@ async function renderOverview(renderGen = STATE.renderGen) {
     const counts = drawTopology($('ovTopoCanvas'), currentSnap, {
       selectedSite: STATE.ovFocusSite,
       focusDim: Boolean(STATE.ovFocusSite),
+      compactGrid: true,
     });
     $('ovPulseLegend').innerHTML = `
       <span class="legend-item"><span class="swatch" style="background:var(--mint)"></span>Healthy (${counts.available})</span>
@@ -841,7 +878,9 @@ async function renderOverview(renderGen = STATE.renderGen) {
     const sy = rect.height / 540;
     let best = null, bestD2 = 144;
     for (const n of STATE.topoNodes || []) {
-      const dx = n.x * sx - mx, dy = n.y * sy - my;
+      const nx = n._px != null ? n._px : n.x * sx;
+      const ny = n._py != null ? n._py : n.y * sy;
+      const dx = nx - mx, dy = ny - my;
       const d2 = dx * dx + dy * dy;
       if (d2 < bestD2) { bestD2 = d2; best = n; }
     }
